@@ -12,7 +12,7 @@ from auto_nobg_worker.engines import FakeEngine
 from auto_nobg_worker.protocol import parse_job
 
 BEAT_S = 0.05
-SLOW_S = 0.5
+SLOW_S = 2.0  # long enough for 4 beats on a slow CI runner
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +42,7 @@ def test_job_beats_while_downloading_loading_and_finalizing(clip, tmp_path, monk
     monkeypatch.setattr(models, "download", slow_download)
     params = job_params(clip, tmp_path / "out", ("matte",))
     # An encoder that is slow to finish after its stdin closes.
-    late = "import sys,time; sys.stdin.buffer.read(); time.sleep(0.5); open(sys.argv[1],'w')"
+    late = f"import sys,time; sys.stdin.buffer.read(); time.sleep({SLOW_S}); open(sys.argv[1],'w')"
     staging = params["outputs"][0]["staging"]
     params["outputs"][0]["encode_argv"] = [sys.executable, "-c", late, staging]
     events = []

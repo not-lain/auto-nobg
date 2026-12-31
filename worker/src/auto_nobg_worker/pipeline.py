@@ -138,6 +138,24 @@ class Progress:
             thread.join()
 
 
+def _kill_tree(proc: subprocess.Popen[Any]) -> None:
+    """Kill `proc` and, on Windows, what it started.
+
+    Chocolatey and Scoop install `ffmpeg.exe` as a shim that runs the real ffmpeg as a
+    child. Killing only the shim leaves that child running and holding the output files.
+    """
+    if sys.platform == "win32" and proc.poll() is None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
 class _Child:
     def __init__(self, argv: tuple[str, ...], stdin: int, stdout: int) -> None:
         self.name = argv[0]
@@ -155,7 +173,7 @@ class _Child:
 
     def kill(self) -> None:
         """Kill and wait, so that Windows lets go of the child's files."""
-        self.proc.kill()
+        _kill_tree(self.proc)
         self.proc.wait()
 
     def failure(self, what: str) -> WorkerError:
@@ -167,7 +185,7 @@ class _Child:
 
     def close(self) -> None:
         if self.proc.poll() is None:
-            self.proc.kill()
+            _kill_tree(self.proc)
         for pipe in (self.proc.stdin, self.proc.stdout):
             if pipe:
                 with contextlib.suppress(OSError):

@@ -67,7 +67,7 @@ runs:
           rm -rf "$dir"
           mkdir -p "$dir"
           case "$ARCHIVE" in
-            *.zip) unzip -q "$tmp/$ARCHIVE" -d "$dir" ;;
+            *.zip) 7z x -y -bd "-o$dir" "$tmp/$ARCHIVE" >/dev/null ;;  # Windows runners have 7z, not unzip
             *) tar -xzf "$tmp/$ARCHIVE" -C "$dir" ;;
           esac
           rm -rf "$tmp"

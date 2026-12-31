@@ -89,6 +89,17 @@ jobs:
           python-version: "3.13"
           activate-environment: true
           enable-cache: false
+      # core/ batch tests make real media with ffmpeg and ffprobe.
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        # Not pinned: Homebrew cannot install an arbitrary formula version.
+        run: brew install ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --version 9.1.0 -y --no-progress
       - run: blood pkg fetch
       - run: blood check
       - run: blood test

@@ -1,5 +1,6 @@
 """Staged outputs: an existing good output survives everything but success."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,22 @@ def test_cancel_keeps_the_previous_outputs(clip, tmp_path):
     out = tmp_path / "out"
     before = previous_outputs(out)
     cancel_while_encoding(job_params(clip, out))
+    assert contents(out) == before
+    assert not partials(out)
+
+
+# What a Chocolatey or Scoop `ffmpeg.exe` shim does: run the real ffmpeg as a child.
+SHIM = "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"
+
+
+@needs_ffmpeg
+def test_cancel_through_an_ffmpeg_shim_removes_the_partials(clip, tmp_path):
+    out = tmp_path / "out"
+    before = previous_outputs(out)
+    params = job_params(clip, out)
+    for output in params["outputs"]:
+        output["encode_argv"] = [sys.executable, "-c", SHIM, *output["encode_argv"]]
+    cancel_while_encoding(params)
     assert contents(out) == before
     assert not partials(out)
 
