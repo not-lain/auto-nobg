@@ -14,7 +14,7 @@ Use it as a desktop app, from the command line, inside **DaVinci Resolve**, or f
 **[Docs](https://not-lain.github.io/auto-nobg/)**
 
 > [!NOTE]
-> auto-nobg is early software built on [Blood](https://github.com/anomalyco/blood), a pre-release language. There are no published releases yet, so you build it from source.
+> auto-nobg is early software built on [Blood](https://github.com/anomalyco/blood), a pre-release language. Release builds are unsigned.
 
 ---
 
@@ -38,6 +38,10 @@ Intel Macs cannot run auto-nobg. The model library depends on `transformers` 5, 
 - The desktop window on Linux also needs [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 and a Vulkan driver.
 
 ## Install
+
+Download the archive for your platform from the [latest release](https://github.com/not-lain/auto-nobg/releases/latest), unpack it, and run `bin/autonobg doctor`. Check the archive against `SHA256SUMS.txt` from the same release. The Linux archives are command line only.
+
+To build from source instead:
 
 ```bash
 git clone https://github.com/not-lain/auto-nobg

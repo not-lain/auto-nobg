@@ -1,10 +1,12 @@
 name: Release build
 
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (for example v0.1.0)"
+        description: "Release tag to build and publish (for example v0.1.0)"
         required: true
         type: string
 
@@ -15,8 +17,10 @@ env:
   BLOOD_VERSION: "0.0.28" # must match `toolchain` in workspace.blood
   # Release binaries must run on CPUs other than the runner's.
   BLOOD_CPU: generic
+  TAG: ${{ inputs.tag || github.ref_name }}
 
-# This workflow only uploads unsigned archives as workflow artifacts.
+# Builds unsigned archives and publishes them, with SHA256SUMS.txt, as the GitHub
+# release for the tag.
 #
 # TODO, following auto-subs (.github/workflows/package.yml):
 #   macOS: import the Developer ID certificates into a temporary keychain,
@@ -26,8 +30,6 @@ env:
 #   Linux: consider .deb and .rpm packages. The GUI also needs wgpu-native v29 at
 #     build and run time, which this workflow does not install, so these Linux
 #     binaries are CLI only.
-#   All: attach the archives and a SHA256SUMS.txt to the GitHub release for the tag
-#     (needs `contents: write`).
 
 jobs:
   build:
@@ -45,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ env.TAG }}
       - uses: ./.github/actions/setup-blood
         with:
           version: ${{ env.BLOOD_VERSION }}
@@ -57,14 +59,10 @@ jobs:
           blood build app.main --release -o dist/autonobg
       - name: Package (macOS, Linux)
         if: runner.os != 'Windows'
-        env:
-          TAG: ${{ inputs.tag }}
         run: ./scripts/package.sh --version "${TAG#v}"
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          TAG: ${{ inputs.tag }}
         run: ./scripts/package.ps1 -Version ($env:TAG -replace '^v', '')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -73,3 +71,31 @@ jobs:
             dist/autonobg-*.tar.gz
             dist/autonobg-*.zip
           if-no-files-found: error
+
+  publish:
+    # A failed experimental (Windows) build still counts as success here, so the
+    # release ships whatever built.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: autonobg-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          ls autonobg-* > /dev/null
+          sha256sum autonobg-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" autonobg-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" autonobg-* SHA256SUMS.txt --title "auto-nobg $TAG" --generate-notes --verify-tag
+          fi

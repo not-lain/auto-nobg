@@ -22,9 +22,15 @@ Intel Macs cannot run auto-nobg. The model library depends on `transformers` 5, 
 - An NVIDIA GPU or Apple Silicon is strongly recommended. The CPU works and is slow.
 - DaVinci Resolve, only for the [Resolve integration](resolve.md).
 
-## Build from source
+## Download a release
 
-There are no published releases yet, so you build it yourself.
+1. Download the archive for your platform from the [latest release](https://github.com/not-lain/auto-nobg/releases/latest).
+2. Check it against `SHA256SUMS.txt` from the same release.
+3. Unpack it and run `bin/autonobg doctor`.
+
+Release builds are unsigned, so macOS Gatekeeper and Windows SmartScreen warn on first launch. The Linux archives are command line only, because the desktop window needs wgpu-native at build time. Build from source for the Linux window.
+
+## Build from source
 
 ```sh
 git clone https://github.com/not-lain/auto-nobg
