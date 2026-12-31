@@ -1,0 +1,65 @@
+namespace core.env
+
+priv fn under(base: str, a: str, b: str) -> str {
+    core.join(core.join(base, a), b)
+}
+
+priv fn posix(base: str, a: str, b: str) -> str {
+    std.path.join(std.path.join(base, a), b)
+}
+
+test "data dir per OS" {
+    assert data_dir_in(.Windows, .Some("L"), .Some("h"), .None) == .Some(std.path.join("L", "com.autonobg"))
+    assert data_dir_in(.MacOs, .None, .Some("h"), .Some("x")) == .Some(std.path.join(posix("h", "Library", "Application Support"), "com.autonobg"))
+    assert data_dir_in(.Linux, .None, .Some("h"), .Some("x")) == .Some(std.path.join("x", "com.autonobg"))
+    assert data_dir_in(.Linux, .None, .Some("h"), .Some("")) == .Some(std.path.join(posix("h", ".local", "share"), "com.autonobg"))
+    assert data_dir_in(.Windows, .None, .Some("h"), .None).is_none()
+}
+
+priv fn resolve_in(override_dir: Option<str>, exe: str) -> str needs { std.sys.Fs } {
+    try { find_resource_dir(override_dir, exe)? } catch { e => "error: ${e.reason}" }
+}
+
+test "resource dir order: override, installed share, walk up from the executable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/opt/share/autonobg")?
+        std.sys.Fs.make_dir_all("/repo/a/b")?
+        std.sys.Fs.make_dir_all("/over")?
+        std.sys.write_text("/repo/models.json", "{}")?
+        std.sys.write_text("/over/models.json", "{}")?
+        assert resolve_in(.None, "/repo/a/b") == "/repo"
+        std.sys.write_text("/opt/share/autonobg/models.json", "{}")?
+        assert resolve_in(.None, "/opt/bin") == under("/opt", "share", "autonobg")
+        assert resolve_in(.Some("/over"), "/opt/bin") == "/over"
+        assert resolve_in(.Some("/typo"), "/opt/bin").starts_with("error: AUTONOBG_RESOURCE_DIR=/typo")
+        assert resolve_in(.None, "/x/bin").starts_with("error: resources not found")
+    }
+}
+
+test "a tool beside the exe beats PATH" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.make_dir_all("/usr")?
+        std.sys.write_text(core.join("/usr", "uv"), "")?
+        assert find_tool("uv", "", "/app", "/usr") == .Some(core.join("/usr", "uv"))
+        std.sys.write_text(core.join("/app", "uv"), "")?
+        assert find_tool("uv", "", "/app", "/usr") == .Some(core.join("/app", "uv"))
+        assert find_tool("ffmpeg", "", "/app", "/usr").is_none()
+    }
+}
+
+test "accelerator choice" {
+    assert pick_accel(.None, .Windows, true) == "cu130"
+    assert pick_accel(.None, .Linux, true) == "cu130"
+    assert pick_accel(.None, .Linux, false) == "cpu"
+    assert pick_accel(.None, .MacOs, true) == "cpu"
+    assert pick_accel(.Some("cpu"), .Windows, true) == "cpu"
+    assert pick_accel(.Some(""), .Windows, true) == "cu130"
+}
+
+test "worker launch line matches the protocol" {
+    let l = worker_launch("uv", "res", "data", "cu130")
+    assert l.program == "uv"
+    assert l.args == ["run", "--project", core.join("res", "worker"), "--frozen", "--no-dev", "--extra", "cu130", "python", "-m", "auto_nobg_worker"]
+    assert l.env.contains(("UV_PROJECT_ENVIRONMENT", core.join("data", "worker-venv")))
+}

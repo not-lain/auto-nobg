@@ -1,0 +1,105 @@
+/// Exact frame-rate and frame-range arithmetic.
+namespace core.frames
+
+/// A frame rate as an exact fraction: `24000/1001`, `25/1`.
+@derive(Copy, Eq, Show)
+pub struct Rational {
+    num: u64,
+    den: u64,
+}
+
+/// A half-open range of source frames: `start` is included, `end` is not.
+@derive(Copy, Eq, Show)
+pub struct SourceRange {
+    start: u64,
+    end: u64,
+}
+
+/// Number of frames in `r`, 0 when `end <= start`.
+pub fn SourceRange.len(r: SourceRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0 }
+}
+
+/// Resolve reports NTSC rates rounded to a few decimals.
+priv fn ntsc(text: str) -> Option<Rational> {
+    match text {
+        "23.976" | "23.98" => .Some(Rational { num: 24000, den: 1001 }),
+        "29.97" => .Some(Rational { num: 30000, den: 1001 }),
+        "47.952" => .Some(Rational { num: 48000, den: 1001 }),
+        "59.94" => .Some(Rational { num: 60000, den: 1001 }),
+        "119.88" => .Some(Rational { num: 120000, den: 1001 }),
+        _ => .None,
+    }
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+priv fn reduced(num: u64, den: u64) -> Rational fails { std.Malformed } {
+    if num == 0 || den == 0 { fail std.Malformed { at: 0 } }
+    let g = gcd(num, den)
+    Rational { num: num / g, den: den / g }
+}
+
+/// Parses `"24000/1001"`, `"25"`, `"12.5"` and Resolve's `"23.976"`. Zero rates fail.
+pub fn Rational.parse(text: str) -> Rational fails { std.Malformed } {
+    let t = text.trim()
+    if ntsc(t) is .Some(r) { return r }
+    let bad = std.Malformed { at: 0 }
+    try {
+        if t.contains("/") {
+            let parts = t.split("/")
+            if parts.len() != 2 { fail bad }
+            reduced(std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?)?
+        } else if t.contains(".") {
+            let parts = t.split(".")
+            if parts.len() != 2 || parts[1].len() > 6 { fail bad }
+            let scale: u64 = 1
+            for _ in 0..parts[1].len() { scale *= 10 }
+            let whole = std.num.parse_u64(parts[0])?
+            let frac = if parts[1].is_empty() { 0 } else { std.num.parse_u64(parts[1])? }
+            if whole > 1_000_000 { fail bad }
+            reduced(whole * scale + frac, scale)?
+        } else {
+            reduced(std.num.parse_u64(t)?, 1)?
+        }
+    } catch {
+        std.Malformed { .. } => fail bad,
+        std.Overflow => fail bad,
+    }
+}
+
+/// `"24000/1001"`, or `"25"` for a whole rate: the form ffmpeg's `-r` takes.
+pub fn Rational.text(r: Rational) -> str {
+    if r.den == 1 { "${r.num}" } else { "${r.num}/${r.den}" }
+}
+
+/// Microseconds, rounded to nearest, at which `frame` starts.
+pub fn frame_micros(frame: u64, fps: Rational) -> u64 {
+    (frame * fps.den * 1_000_000 + fps.num / 2) / fps.num
+}
+
+/// Where to seek so the first frame ffmpeg keeps is exactly `frame`: half a frame early,
+/// so rounding to microseconds can never land just after the wanted frame and drop it.
+pub fn seek_micros(frame: u64, fps: Rational) -> u64 {
+    if frame == 0 { return 0 }
+    ((2 * frame - 1) * fps.den * 1_000_000 + fps.num) / (2 * fps.num)
+}
+
+/// Frames in `micros` microseconds, rounded to nearest.
+pub fn frames_in_micros(micros: u64, fps: Rational) -> u64 {
+    (micros * fps.num + fps.den * 500_000) / (fps.den * 1_000_000)
+}
+
+/// Microseconds as seconds with exactly six decimals, for ffmpeg `-ss`.
+pub fn format_seconds(micros: u64) -> str {
+    let frac = "${micros % 1_000_000}"
+    let out = "${micros / 1_000_000}."
+    for _ in frac.len()..6 { out.push("0") }
+    out.push(frac)
+    out
+}

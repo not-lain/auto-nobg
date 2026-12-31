@@ -1,0 +1,5 @@
+Package {
+    name: "mcpsrv"
+    version: "0.1.0"
+    deps: [Dep { name: "core" }, Dep { name: "jsonrpc", source: .Blood }, Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }]
+}

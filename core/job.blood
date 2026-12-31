@@ -1,0 +1,239 @@
+/// A job's lifecycle and the `job.run` parameters it sends the worker.
+namespace core.job
+
+/// Where a job is. `Done`, `Failed` and `Cancelled` are final.
+@derive(Copy, Eq, Show)
+pub enum JobState {
+    Queued,
+    Probing,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// Something that happened to a job.
+@derive(Copy, Eq, Show)
+pub enum JobEvent {
+    ProbeStarted,
+    RunStarted,
+    Succeeded,
+    Errored,
+    CancelRequested,
+}
+
+/// An event the current state does not allow.
+@derive(Copy, Eq, Show)
+pub struct BadTransition {
+    state: JobState,
+    event: JobEvent,
+}
+
+/// The whole lifecycle as one table over `(state, event)`.
+pub fn step(state: JobState, event: JobEvent) -> Result<JobState, BadTransition> {
+    let next: Option<JobState> = match (state, event) {
+        (.Queued, .ProbeStarted) => .Some(.Probing),
+        (.Probing, .RunStarted) => .Some(.Running),
+        (.Running, .Succeeded) => .Some(.Done),
+        (.Queued | .Probing | .Running, .Errored) => .Some(.Failed),
+        (.Queued | .Probing | .Running, .CancelRequested) => .Some(.Cancelled),
+        (.Queued, .RunStarted | .Succeeded) => .None,
+        (.Probing, .ProbeStarted | .Succeeded) => .None,
+        (.Running, .ProbeStarted | .RunStarted) => .None,
+        (.Done | .Failed | .Cancelled, _) => .None,
+    }
+    if next is .Some(s) { .Ok(s) } else { .Err(.{ state, event }) }
+}
+
+/// Where the worker runs the model. The renames are the wire names.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Device {
+    @std.Json(rename: "auto")
+    Auto,
+    @std.Json(rename: "cuda")
+    Cuda,
+    @std.Json(rename: "mps")
+    Mps,
+    @std.Json(rename: "cpu")
+    Cpu,
+}
+
+pub fn Device.name(d: Device) -> str {
+    let quoted = std.json.encode(d)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// The device spelled `text`.
+pub fn Device.parse(text: str) -> Option<Device> {
+    try { .Some(std.json.decode<Device>(std.json.encode(text))?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// What a front end parsed, not yet checked. `.None` means the default.
+pub struct Options {
+    model_id: Option<str> = .None,
+    prompt: Option<str> = .None,
+    device: Option<str> = .None,
+    batch_size: Option<u64> = .None,
+    half: bool = true,
+    refine_foreground: bool = false,
+    temporal_smooth: f64 = 0.0,
+    /// Names `core.ffmpeg.parse_kinds` takes. The default is ProRes 4444.
+    formats: Option<Vec<str>> = .None,
+    /// `.None` leaves `out_dir` empty, for `core.session.Session.resolve_run` to choose.
+    out_dir: Option<str> = .None,
+}
+
+/// Why `Options` were refused.
+pub enum OptionError {
+    Kind { error: core.ffmpeg.UnknownKind },
+    NoFormats,
+    BadDevice { value: str },
+    ZeroBatch,
+    BadSmooth,
+    NoOutDir,
+    PromptUnsupported { model_id: str },
+    Model { error: core.models.ModelError },
+}
+
+pub fn OptionError.message(e: OptionError) -> str {
+    match e {
+        .Kind { error } => error.message(),
+        .NoFormats => "formats must not be empty",
+        .BadDevice { value } => "device must be auto, cuda, mps or cpu, got '$value'",
+        .ZeroBatch => "batch_size must be at least 1",
+        .BadSmooth => "temporal_smooth must be at least 0 and below 1",
+        .NoOutDir => "out_dir must not be empty",
+        .PromptUnsupported { model_id } => "model '$model_id' does not take a prompt; use a text-promptable model such as sam3, or drop the prompt",
+        .Model { error } => error.message(),
+    }
+}
+
+/// The one validator. A blank prompt is no prompt, and a model that takes one then uses
+/// the worker's default subject.
+pub fn Options.validate(raw: Options, manifest: core.models.Manifest, allow_fake: bool) -> JobOptions fails { OptionError } {
+    let model = try {
+        core.models.resolve(manifest, raw.model_id ?? manifest.default_id.clone(), allow_fake)?
+    } catch {
+        e => fail OptionError.Model { error: e },
+    }
+    let prompt: Option<str> = .None
+    if raw.prompt is .Some(p) {
+        if !p.trim().is_empty() {
+            if !model.prompts { fail OptionError.PromptUnsupported { model_id: model.id.clone() } }
+            prompt = .Some(p.clone())
+        }
+    }
+    let value: str = (raw.device ?? "auto").clone()
+    let .Some(device) = Device.parse(value) else { fail OptionError.BadDevice { value } }
+    let batch_size = raw.batch_size ?? 1
+    if batch_size == 0 { fail OptionError.ZeroBatch }
+    if !(raw.temporal_smooth >= 0.0 && raw.temporal_smooth < 1.0) { fail OptionError.BadSmooth }
+    let formats: Vec<core.ffmpeg.OutputKind> = [.ProRes4444]
+    if raw.formats is .Some(names) {
+        if names.is_empty() { fail OptionError.NoFormats }
+        formats = try { core.ffmpeg.parse_kinds(names)? } catch {
+            core.ffmpeg.UnknownKind { name } => fail OptionError.Kind { error: .{ name: name.clone() } },
+        }
+    }
+    let out_dir = ""
+    if raw.out_dir is .Some(dir) {
+        if dir.trim().is_empty() { fail OptionError.NoOutDir }
+        out_dir = dir.clone()
+    }
+    JobOptions {
+        model_id: model.id.clone(),
+        prompt,
+        device,
+        batch_size,
+        half: raw.half,
+        refine_foreground: raw.refine_foreground,
+        temporal_smooth: raw.temporal_smooth,
+        formats,
+        out_dir,
+    }
+}
+
+pub fn BadTransition.message(e: BadTransition) -> str {
+    "a job in ${e.state} cannot take ${e.event}"
+}
+
+/// The choices that apply to every input of a run.
+@derive(Show)
+pub struct JobOptions {
+    model_id: str,
+    prompt: Option<str> = .None,
+    device: Device = .Auto,
+    batch_size: u64 = 1,
+    half: bool = true,
+    refine_foreground: bool = false,
+    temporal_smooth: f64 = 0.0,
+    formats: Vec<core.ffmpeg.OutputKind>,
+    out_dir: str,
+}
+
+/// One file the worker writes.
+@derive(std.Json)
+pub struct OutputSpec {
+    kind: core.ffmpeg.OutputKind,
+    pix_fmt: str,
+    path: str,
+    /// Where the encoder writes. The worker renames it onto `path` on success.
+    staging: str,
+    encode_argv: Vec<str>,
+}
+
+/// The params of `job.run` (docs/protocol.md). Field names are the wire names.
+@derive(std.Json)
+pub struct RunParams {
+    job_id: str,
+    model_id: str,
+    prompt: Option<str>,
+    device: str,
+    batch_size: u64,
+    half: bool,
+    refine_foreground: bool,
+    temporal_smooth: f64,
+    width: u64,
+    height: u64,
+    frames: u64,
+    decode_argv: Vec<str>,
+    outputs: Vec<OutputSpec>,
+}
+
+/// Builds the request for one input. `stem` names its outputs; `range` limits the frames.
+pub fn plan(job_id: str, input: str, stem: str, info: core.media.MediaInfo, range: Option<core.frames.SourceRange>, opts: JobOptions, ffmpeg: str) -> RunParams {
+    let outputs: Vec<OutputSpec> = []
+    for kind in opts.formats {
+        let path = core.ffmpeg.encoder_path(opts.out_dir, stem, kind, info.is_image)
+        let staging = core.ffmpeg.encoder_staging_path(opts.out_dir, stem, kind, info.is_image)
+        outputs.push(OutputSpec {
+            kind,
+            pix_fmt: kind.pix_fmt(),
+            path,
+            staging: staging.clone(),
+            encode_argv: core.ffmpeg.encode_argv(ffmpeg, kind, info, input, range, staging),
+        })
+    }
+    let frames = if info.is_image {
+        1
+    } else if range is .Some(r) {
+        r.len()
+    } else {
+        info.frames
+    }
+    RunParams {
+        job_id: job_id.clone(),
+        model_id: opts.model_id.clone(),
+        prompt: opts.prompt.clone(),
+        device: opts.device.name(),
+        batch_size: opts.batch_size,
+        half: opts.half,
+        refine_foreground: opts.refine_foreground,
+        temporal_smooth: opts.temporal_smooth,
+        width: info.width,
+        height: info.height,
+        frames,
+        decode_argv: core.ffmpeg.decode_argv(ffmpeg, input, info, range),
+        outputs,
+    }
+}

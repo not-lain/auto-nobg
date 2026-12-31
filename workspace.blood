@@ -1,0 +1,4 @@
+Workspace {
+    members: ["core", "app", "tools", "site", "gui", "mcpsrv"]
+    toolchain: "0.0.28"
+}

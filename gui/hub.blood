@@ -1,0 +1,119 @@
+/// The Hub search panel: its state and the steps `gui.update` takes for it.
+namespace gui
+
+/// The repo the user asked to add, waiting for its details and a yes.
+pub struct Confirm {
+    repo: str,
+    model: Option<core.models.HubResult> = .None,
+    error: Option<str> = .None,
+    saving: bool = false,
+}
+
+pub struct Hub {
+    open: bool = false,
+    query: str = "",
+    show_all: bool = false,
+    /// Ticks left before the typed query is sent; 0 when none is waiting.
+    wait: u64 = 0,
+    /// Numbers each search, so a slow answer to an older query is dropped.
+    seq: u64 = 0,
+    loading: bool = false,
+    error: Option<str> = .None,
+    results: Vec<core.models.HubResult> = [],
+    confirm: Option<Confirm> = .None,
+}
+
+/// 300 ms of quiet at one tick every 50 ms.
+pub const SEARCH_WAIT_TICKS: u64 = 6
+
+priv fn search(mut s: AppState, mut effects: Vec<Effect>) {
+    s.hub.wait = 0
+    s.hub.seq += 1
+    s.hub.loading = true
+    s.hub.error = .None
+    effects.push(.Send { command: .Search { seq: s.hub.seq, query: s.hub.query.trim().clone(), only_compatible: !s.hub.show_all } })
+}
+
+fn hub_open(mut s: AppState, mut effects: Vec<Effect>) {
+    s.hub.open = true
+    s.hub.confirm = .None
+    if s.hub.results.is_empty() && !s.hub.loading { search(mut s, mut effects) }
+}
+
+fn hub_type(mut s: AppState, text: str) {
+    if s.hub.query == text { return }
+    s.hub.query = text.clone()
+    s.hub.wait = SEARCH_WAIT_TICKS
+}
+
+fn hub_tick(mut s: AppState, mut effects: Vec<Effect>) {
+    if s.hub.wait == 0 { return }
+    s.hub.wait -= 1
+    if s.hub.wait == 0 { search(mut s, mut effects) }
+}
+
+fn hub_toggle_all(mut s: AppState, mut effects: Vec<Effect>) {
+    s.hub.show_all = !s.hub.show_all
+    search(mut s, mut effects)
+}
+
+fn hub_ask(mut s: AppState, repo: str, mut effects: Vec<Effect>) {
+    s.hub.confirm = .Some(Confirm { repo: repo.clone() })
+    effects.push(.Send { command: .Inspect { repo: repo.clone() } })
+}
+
+fn hub_confirm(mut s: AppState, mut effects: Vec<Effect>) {
+    let .Some(confirm) = s.hub.confirm else { return }
+    if confirm.saving { return }
+    let .Some(model) = confirm.model else { return }
+    // The worker refuses these at run time, so they are refused here.
+    if !addable(model) { return }
+    effects.push(.Send { command: .SaveModel { model: model.clone() } })
+    s.hub.confirm = .Some(Confirm { repo: confirm.repo.clone(), model: .Some(model.clone()), saving: true })
+}
+
+fn hub_results(mut s: AppState, seq: u64, results: Vec<core.models.HubResult>) {
+    if seq != s.hub.seq { return }
+    s.hub.loading = false
+    s.hub.results = results.clone()
+}
+
+fn hub_search_failed(mut s: AppState, seq: u64, reason: str) {
+    if seq != s.hub.seq { return }
+    s.hub.loading = false
+    s.hub.results = []
+    s.hub.error = .Some(reason.clone())
+}
+
+fn hub_inspected(mut s: AppState, move model: core.models.HubResult) {
+    let .Some(confirm) = s.hub.confirm else { return }
+    if confirm.repo != model.repo { return }
+    s.hub.confirm = .Some(Confirm { repo: model.repo.clone(), model: .Some(move model) })
+}
+
+fn hub_inspect_failed(mut s: AppState, repo: str, reason: str) {
+    let .Some(confirm) = s.hub.confirm else { return }
+    if confirm.repo != repo { return }
+    s.hub.confirm = .Some(Confirm { repo: repo.clone(), error: .Some(reason.clone()) })
+}
+
+fn hub_added(mut s: AppState) { s.hub.confirm = .None }
+
+fn hub_save_failed(mut s: AppState) {
+    let .Some(confirm) = s.hub.confirm else { return }
+    s.hub.confirm = .Some(Confirm { repo: confirm.repo.clone(), model: confirm.model.clone() })
+}
+
+/// Whether the confirm step may save this repo. An `unknown` one may be: the step says
+/// so and asks.
+pub fn addable(model: core.models.HubResult) -> bool { model.compat != core.models.Compat.Incompatible }
+
+/// The results to list, in the worker's order: incompatible repos only with "Show all".
+pub fn Hub.visible(h: Hub) -> Vec<core.models.HubResult> { core.models.listed(h.results, h.show_all) }
+
+/// `1234567` as `1.2M`.
+pub fn count_text(n: u64) -> str {
+    if n >= 1_000_000 { return "${n / 1_000_000}.${n / 100_000 % 10}M" }
+    if n >= 1_000 { return "${n / 1_000}.${n / 100 % 10}k" }
+    "$n"
+}

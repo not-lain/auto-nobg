@@ -1,0 +1,312 @@
+/// The file mailbox shared with the Lua script inside Resolve (docs/bridge.md).
+namespace core.bridge
+
+/// Why a mailbox call failed.
+pub enum BridgeError {
+    NotRunning,
+    TimedOut { func: str },
+    Handler { func: str, message: str },
+    Io { reason: str },
+    /// Another auto-nobg process held the mailbox for the whole wait.
+    Busy { func: str },
+}
+
+/// The message to show for `e`.
+pub fn BridgeError.message(e: BridgeError) -> str {
+    match e {
+        .NotRunning => "DaVinci Resolve is not answering. In Resolve, run Workspace > Scripts > AutoNobg.",
+        .TimedOut { func } => "Resolve did not finish $func in time",
+        .Handler { func, message } => "Resolve $func failed: $message",
+        .Io { reason } => "cannot use the Resolve mailbox: $reason",
+        .Busy { func } => "another auto-nobg is talking to Resolve, so $func was not sent",
+    }
+}
+
+/// The sending side of one mailbox.
+pub struct Bridge {
+    dir: str,
+    last_id: u64 = 0,
+}
+
+const PIECE_BYTES: u64 = 60_000
+const ACK_WAIT_NS: u64 = 2_000_000_000
+const POLL_MS: u64 = 50
+/// How long `ping` waits for a script that acks but does not answer.
+const PING_TIMEOUT_MS: i64 = 10_000
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+/// The mailbox folder. Resolve's Lua file API cannot open non-ASCII Windows paths, so
+/// such a profile uses the 8.3 form of `%LOCALAPPDATA%` (`short_local`), which keeps the
+/// profile's access list. Where Windows gives none, it uses a folder of the user's own
+/// under `%PROGRAMDATA%`.
+pub fn mailbox_dir_in(os: std.os.Os, data_dir: str, short_local: Option<str>, program_data: Option<str>, user: str) -> str {
+    let base = data_dir.clone()
+    if os is .Windows && !is_ascii(data_dir) {
+        let moved = false
+        if short_local is .Some(short) {
+            if !short.is_empty() && is_ascii(short) {
+                base = std.path.join(short, core.APP_ID)
+                moved = true
+            }
+        }
+        if !moved {
+            if program_data is .Some(p) {
+                let name = std.text.ascii_lower_str(if user.is_empty() { data_dir.clone() } else { user.clone() })
+                let bytes = std.bytes.of_str(name)
+                base = std.path.join(std.path.join(p, core.APP_ID), "${std.hash.xxh64(bytes.view_of(), 0)}")
+            }
+        }
+    }
+    std.path.join(base, "resolve-bridge")
+}
+
+/// The 8.3 form of `dir`, from the shell's file system object. The path goes in through
+/// the environment, so nothing in it is read as code.
+priv fn short_path(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-NonInteractive", "-Command", r"(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:AUTONOBG_LONG_PATH).ShortPath"] {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(core.worker.merged_env(std.sys.Env.vars(), [("AUTONOBG_LONG_PATH", dir.clone())]))
+    try {
+        let out = std.sys.Process.run(cmd)?.stdout.trim().clone()
+        if out.is_empty() { .None } else { .Some(out) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+/// This user's mailbox folder. The installer bakes the same path into the Lua script.
+pub fn mailbox() -> str needs { std.sys.Env, std.sys.Process } fails { core.env.SetupError } {
+    let data = core.env.data_dir()?
+    let short: Option<str> = .None
+    if std.os.target() is .Windows && !is_ascii(data) {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) { short = short_path(local) }
+    }
+    mailbox_dir_in(std.os.target(), data, short, std.sys.Env.var("PROGRAMDATA"), std.sys.Env.var("USERNAME") ?? "")
+}
+
+/// `]`, `level` times `=`, then `]` when `closed`.
+priv fn bracket(level: u64, closed: bool) -> str {
+    let out = "]"
+    for _ in 0..level { out.push("=") }
+    if closed { out.push("]") }
+    out
+}
+
+/// Splits `body` on character boundaries. A piece never ends in `]` plus `level` `=`,
+/// which would close the Lua string early together with the bracket after it.
+priv fn pieces(body: str, level: u64) -> Vec<str> {
+    let false_close = bracket(level, false)
+    let out: Vec<str> = []
+    loop (at: u64 = 0) {
+        if body.len() - at <= PIECE_BYTES {
+            let last = body[at..].clone()
+            out.push(move last)
+            break
+        }
+        let end = body.floor_char_boundary(at + PIECE_BYTES)
+        if body[at..end].ends_with(false_close) { end -= 1 }
+        let piece = body[at..end].clone()
+        out.push(move piece)
+        continue(end)
+    }
+    out
+}
+
+/// The text of `request.lua`: a chunk returning the id and the JSON body.
+pub fn request_chunk(id: str, body: str) -> str {
+    let level: u64 = 1
+    while body.contains(bracket(level, true)) { level += 1 }
+    let eq = bracket(level, false)[1..]
+    let parts = pieces(body, level)
+    if parts.len() == 1 {
+        return "return { id = \"$id\", body = [$eq[${parts[0]}]$eq] }\n"
+    }
+    let out = "return { id = \"$id\", body = table.concat({\n"
+    for part in parts { out.push("[$eq[$part]$eq],\n") }
+    out.push("}) }\n")
+    out
+}
+
+/// The request body: `params_json` (a JSON object) with `func` added as its first key.
+pub fn request_body(func: str, params_json: str) -> str {
+    let head = "{\"func\":${std.json.encode(func)}"
+    let rest = params_json.trim()
+    if rest.len() < 2 || rest[1..rest.len() - 1].trim().is_empty() { return "$head}" }
+    "$head,${rest[1..]}"
+}
+
+/// Windows-1252 code points for bytes 0x80..0x9F; other high bytes match Latin-1.
+const CP1252_HIGH: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]
+
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    let v = c.to_u64()
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        out.push_byte((0xC0 + v / 64).to_u8())
+        out.push_byte((0x80 + v % 64).to_u8())
+    } else {
+        out.push_byte((0xE0 + v / 4096).to_u8())
+        out.push_byte((0x80 + v / 64 % 64).to_u8())
+        out.push_byte((0x80 + v % 64).to_u8())
+    }
+}
+
+/// Length of the well-formed UTF-8 sequence at `at`, 0 when there is none.
+priv fn utf8_len(b: [u8], at: u64) -> u64 {
+    let lead = b[at]
+    let n: u64 = if lead < 0x80 { 1 } else if lead >= 0xC2 && lead < 0xE0 { 2 } else if lead >= 0xE0 && lead < 0xF0 { 3 } else if lead >= 0xF0 && lead < 0xF5 { 4 } else { 0 }
+    if n == 0 || at + n > b.len() { return 0 }
+    let piece = Vec.with_capacity<u8>(n)
+    for i in at..at + n { piece.push(b[i]) }
+    try {
+        let _ = std.text.from_utf8_slice(piece.view_of())?
+        n
+    } catch {
+        std.Malformed { .. } => 0,
+    }
+}
+
+/// Text from Resolve: our own strings come back as UTF-8, but names and paths from its
+/// API arrive in the ANSI code page. Bytes that are not UTF-8 are read as Windows-1252.
+pub fn decode_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    loop (at: u64 = 0) {
+        if at >= bytes.len() { break }
+        let n = utf8_len(bytes, at)
+        if n == 0 {
+            let b = bytes[at]
+            push_utf8(mut out, if b < 0xA0 { CP1252_HIGH[b.to_u64() - 0x80] } else { b.to_u32() })
+            continue(at + 1)
+        }
+        for i in at..at + n { out.push_byte(bytes[i]) }
+        continue(at + n)
+    }
+    out.to_str() ?? ""
+}
+
+/// The JSON of a `<id>:<base64>` reply to request `id`. `.None` for another request's
+/// reply or a half-written file.
+pub fn parse_reply(text: str, id: str) -> Option<str> {
+    let t = text.trim()
+    let prefix = "$id:"
+    if !t.starts_with(prefix) { return .None }
+    let encoded = std.bytes.of_str(t[prefix.len()..])
+    let bytes = try { std.enc.base64_decode_vec(encoded.view_of(), .Standard)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let json = decode_text(bytes.view_of())
+    try {
+        let _ = std.json.Doc.parse(json)?
+        .Some(json)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn read_reply(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(decode_text(bytes.view_of()).trim())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Writes `request.lua` atomically and returns its id.
+pub fn post(mut b: Bridge, func: str, params_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { BridgeError } {
+    // Unix milliseconds times 1000, bumped so ids stay increasing, then the process id, so
+    // two processes never share one. All digits: the script reads the first 13 as the time.
+    let millis = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let next = std.num.max(millis * 1000, b.last_id + 1)
+    b.last_id = next
+    let id = "$next${std.os.current_pid()}"
+    let request = core.join(b.dir, "request.lua")
+    let tmp = core.join(b.dir, "request.lua.tmp")
+    try {
+        std.sys.Fs.make_dir_all(b.dir)?
+        std.sys.write_text(tmp, request_chunk(id, request_body(func, params_json)))?
+        remove_quiet(request)
+        std.sys.Fs.rename(tmp, request)?
+    } catch {
+        std.sys.IoError { kind, path } => fail BridgeError.Io { reason: "$path: $kind" },
+    }
+    id
+}
+
+/// A `{"error": true}` reply is a failure.
+priv fn checked(func: str, json: str) -> str fails { BridgeError } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let failed = try { root.bool_or("error", false)? } catch { std.json.Bad { .. } => false }
+    if failed {
+        let message = try { root.str_or("message", "unknown error")? } catch { std.json.Bad { .. } => "unknown error" }
+        fail BridgeError.Handler { func: func.clone(), message }
+    }
+    json.clone()
+}
+
+/// Waits for the reply to `id`. No ack within two seconds means no script is listening.
+pub fn wait_reply(b: Bridge, id: str, func: str, timeout: std.time.Duration) -> str needs { std.sys.Fs, std.sys.Clock } fails { BridgeError } {
+    let started = std.sys.Clock.now()
+    let acked = false
+    let ack_path = core.join(b.dir, "ack.txt")
+    let response_path = core.join(b.dir, "response.txt")
+    loop {
+        if read_reply(response_path) is .Some(text) {
+            if parse_reply(text, id) is .Some(json) { return checked(func, json)? }
+        }
+        if !acked {
+            if read_reply(ack_path) is .Some(text) { acked = text == "$id:" || text == id }
+        }
+        let waited = std.sys.Clock.now() - started
+        if waited >= timeout.ns.to_u64() { fail BridgeError.TimedOut { func: func.clone() } }
+        if !acked && waited >= ACK_WAIT_NS { fail BridgeError.NotRunning }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS.to_i64()))
+    }
+}
+
+/// Holds the mailbox's lock file, so the window, the command line and the MCP server
+/// never overwrite each other's request or reply.
+priv fn hold(b: Bridge, func: str, timeout: std.time.Duration) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { BridgeError } {
+    try {
+        std.sys.Fs.make_dir_all(b.dir)?
+        std.sys.Fs.lock_path_within(core.join(b.dir, "bridge"), timeout)?
+    } catch {
+        std.sys.IoError { kind, path } => if kind is .TimedOut {
+            fail BridgeError.Busy { func: func.clone() }
+        } else {
+            fail BridgeError.Io { reason: "$path: $kind" }
+        },
+    }
+}
+
+/// Sends `func` and returns the reply JSON. The request file never outlives the call.
+pub fn call(mut b: Bridge, func: str, params_json: str, timeout: std.time.Duration) -> str needs { std.sys.Fs, std.sys.Clock } fails { BridgeError } {
+    let lock = hold(b, func, timeout)?
+    defer lock.release()
+    let id = post(mut b, func, params_json)?
+    defer remove_quiet(core.join(b.dir, "request.lua"))
+    wait_reply(b, id, func, timeout)?
+}
+
+/// Checks that the script in Resolve is listening.
+pub fn ping(mut b: Bridge) needs { std.sys.Fs, std.sys.Clock } fails { BridgeError } {
+    let _ = call(mut b, "Ping", "{}", std.time.millis(PING_TIMEOUT_MS))?
+}

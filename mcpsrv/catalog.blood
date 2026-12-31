@@ -1,0 +1,120 @@
+/// What the server advertises: tools with their schemas, resources and the prompt.
+namespace mcpsrv.catalog
+
+/// A file under the resource dir served as an MCP resource.
+pub struct FileResource {
+    uri: str,
+    path: str,
+    name: str,
+    mime: str,
+}
+
+pub fn file_resources() -> Vec<FileResource> {
+    [
+        .{ uri: "autonobg://models.json", path: "models.json", name: "Model registry", mime: "application/json" },
+        .{ uri: "autonobg://docs/protocol.md", path: "docs/protocol.md", name: "Worker protocol", mime: "text/markdown" },
+    ]
+}
+
+pub const PROMPT_NAME: str = "cut_out_subject"
+
+/// The one message of the `cut_out_subject` prompt.
+pub fn cut_out_text(path: str, subject: str) -> str {
+    let args = "{\"inputs\": [${std.json.encode(path)}], \"out_dir\": \"<folder for the results>\", \"model_id\": \"sam3\", \"prompt\": ${std.json.encode(subject)}}"
+    "Cut ${std.json.encode(subject)} out of the file ${std.json.encode(path)}. Call the remove_background tool with arguments $args. SAM3 is gated: if the call reports MODEL_GATED, tell the user to accept the license on Hugging Face and set HF_TOKEN. Report the output paths when it finishes."
+}
+
+const FORMATS_PROP: str = r#""formats":{"type":"array","items":{"type":"string","enum":["prores4444","png_seq","matte"]},"minItems":1,"uniqueItems":true,"description":"Default [\"prores4444\"]. prores4444: .mov with alpha. png_seq: RGBA PNG frames (one PNG for a still image; use this for images). matte: grayscale .mov."}"#
+
+const EMPTY_INPUT: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+const MODEL_LIST_OUT: str = r#"{"type":"object","properties":{"models":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"source":{"type":"string","enum":["builtin","user","hub"]},"description":{"type":"string"},"license":{"type":"string"},"params":{"type":"string"},"gated":{"type":"boolean"},"prompts":{"type":"boolean"},"is_default":{"type":"boolean"},"downloaded":{"type":["boolean","null"]},"size_bytes":{"type":["integer","null"]}},"required":["id","name","source","description","license","params","gated","prompts","is_default","downloaded","size_bytes"]}},"status_error":{"type":["string","null"]}},"required":["models","status_error"]}"#
+
+const PULL_IN: str = r#"{"type":"object","properties":{"model_id":{"type":"string","minLength":1,"description":"An id from list_models, or hf:owner/name."}},"required":["model_id"],"additionalProperties":false}"#
+const PULL_OUT: str = r#"{"type":"object","properties":{"model_id":{"type":"string"},"downloaded":{"type":"boolean"}},"required":["model_id","downloaded"]}"#
+
+priv fn remove_in() -> str {
+    let out = r#"{"type":"object","properties":{"inputs":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"description":"Video or image files, folders of them, or globs such as shots/*.mp4. Absolute paths are safest."},"out_dir":{"type":"string","minLength":1,"description":"Folder for the results, created if missing. Files named <stem>_nobg are overwritten unless skip_existing."},"model_id":{"type":"string","description":"An id from list_models, or hf:owner/name for any compatible Hub repo. Default: the registry default."},"prompt":{"type":"string","description":"What to keep, only for text-promptable (SAM3) models."},"#
+    out.push(FORMATS_PROP)
+    out.push(r#","device":{"type":"string","enum":["auto","cuda","mps","cpu"]},"batch_size":{"type":"integer","minimum":1},"refine_foreground":{"type":"boolean"},"temporal_smooth":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"Matte smoothing across frames, 0 is off."},"recursive":{"type":"boolean","description":"Also take folders inside the input folders."},"skip_existing":{"type":"boolean","description":"Skip inputs whose requested outputs all exist."}},"required":["inputs","out_dir"],"additionalProperties":false}"#)
+    out
+}
+
+const REMOVE_OUT: str = r#"{"type":"object","properties":{"model_id":{"type":"string"},"results":{"type":"array","items":{"type":"object","properties":{"input":{"type":"string"},"outputs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"path":{"type":"string","description":"A video PNG sequence is a %06d pattern numbered from 0."}},"required":["kind","path"]}},"frames":{"type":"integer"},"elapsed_s":{"type":"number"},"fps":{"type":"number","description":"Processing speed in frames per second, not the video frame rate."}},"required":["input","outputs","frames","elapsed_s","fps"]}},"skipped":{"type":"array","items":{"type":"object","properties":{"input":{"type":"string"},"outputs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"path":{"type":"string"}},"required":["kind","path"]}}},"required":["input","outputs"]}},"failed":{"type":"array","items":{"type":"object","properties":{"input":{"type":"string"},"error":{"type":"string"}},"required":["input","error"]}}},"required":["model_id","results","skipped","failed"]}"#
+
+const SEARCH_IN: str = r#"{"type":"object","properties":{"query":{"type":"string","description":"Omit to list the most downloaded compatible models."},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Default 20."},"include_unknown":{"type":"boolean","description":"Search the whole Hub and list incompatible repos too."}},"additionalProperties":false}"#
+const HUB_RESULT: str = r#"{"type":"object","properties":{"repo":{"type":"string"},"model_id":{"type":"string","description":"Usable as model_id as it is."},"downloads":{"type":"integer"},"likes":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}},"pipeline_tag":{"type":["string","null"]},"gated":{"type":"boolean"},"loader":{"type":["string","null"]},"compat":{"type":"string","enum":["verified","compatible","likely","unknown","incompatible"]},"reason":{"type":["string","null"],"description":"Why compat is unknown or incompatible."},"prompts":{"type":"boolean"},"last_modified":{"type":["string","null"]},"size_bytes":{"type":["integer","null"]},"license":{"type":["string","null"]},"description":{"type":["string","null"]}},"required":["repo","model_id","downloads","likes","tags","pipeline_tag","gated","loader","compat","reason","prompts","last_modified","size_bytes","license","description"]}"#
+
+priv fn search_out() -> str {
+    let out = r#"{"type":"object","properties":{"query":{"type":"string"},"results":{"type":"array","items":"#
+    out.push(HUB_RESULT)
+    out.push(r#"}},"required":["query","results"]}"#)
+    out
+}
+
+const REPO_IN: str = r#"{"type":"object","properties":{"repo":{"type":"string","minLength":3,"description":"owner/name on the Hugging Face Hub."}},"required":["repo"],"additionalProperties":false}"#
+const ADD_IN: str = r#"{"type":"object","properties":{"repo":{"type":"string","minLength":3,"description":"owner/name on the Hugging Face Hub."},"force":{"type":"boolean","description":"Add a repo whose compat is unknown. Ask the user first. Incompatible repos are always refused."}},"required":["repo"],"additionalProperties":false}"#
+const ADD_OUT: str = r#"{"type":"object","properties":{"model_id":{"type":"string"},"repo":{"type":"string"},"added":{"type":"boolean","description":"False when it was already added."},"compat":{"type":"string","enum":["verified","compatible","likely","unknown"]},"gated":{"type":"boolean"},"prompts":{"type":"boolean"},"size_bytes":{"type":["integer","null"]},"license":{"type":"string"}},"required":["model_id","repo","added","compat","gated","prompts","size_bytes","license"]}"#
+
+const PROBE_IN: str = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}"#
+const PROBE_OUT: str = r#"{"type":"object","properties":{"path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"fps":{"type":"number"},"fps_exact":{"type":"string"},"frames":{"type":"integer"},"duration_s":{"type":"number"},"has_audio":{"type":"boolean"},"is_image":{"type":"boolean"}},"required":["path","width","height","fps","fps_exact","frames","duration_s","has_audio","is_image"]}"#
+
+const TIMELINE_OUT: str = r#"{"type":"object","properties":{"project":{"type":"string"},"timeline":{"type":"string"},"timeline_id":{"type":"string"},"fps":{"type":"string"},"start_frame":{"type":"integer"},"end_frame":{"type":"integer"},"tracks":{"type":"array","items":{"type":"object","properties":{"index":{"type":"integer"},"name":{"type":"string"},"enabled":{"type":"boolean"},"locked":{"type":"boolean"}},"required":["index","name","enabled","locked"]}},"items":{"type":"array","items":{"type":"object","properties":{"item_id":{"type":"string"},"name":{"type":"string"},"track":{"type":"integer"},"start":{"type":"integer"},"end":{"type":"integer"},"selected":{"type":"boolean"}},"required":["item_id","name","track","start","end","selected"]}}},"required":["project","timeline","timeline_id","fps","start_frame","end_frame","tracks","items"]}"#
+
+priv fn selection_in() -> str {
+    let out = r#"{"type":"object","properties":{"item_ids":{"type":"array","items":{"type":"string"},"description":"Timeline item ids from resolve_timeline. Omit to process the clip under the playhead."},"#
+    out.push(FORMATS_PROP)
+    out.push(r#","model_id":{"type":"string"},"prompt":{"type":"string"},"out_dir":{"type":"string","description":"Default: a new folder in the app data dir."}},"additionalProperties":false}"#)
+    out
+}
+
+const SELECTION_OUT: str = r#"{"type":"object","properties":{"out_dir":{"type":"string"},"placed":{"type":"array","items":{"type":"object","properties":{"item_id":{"type":"string"},"kind":{"type":"string"},"track":{"type":["integer","null"]},"ok":{"type":"boolean"},"error":{"type":["string","null"]}},"required":["item_id","kind","track","ok","error"]}},"failed":{"type":"array","items":{"type":"string"}}},"required":["out_dir","placed","failed"]}"#
+
+const DOCTOR_OUT: str = r#"{"type":"object","properties":{"resource_dir":{"type":["string","null"]},"data_dir":{"type":["string","null"]},"ffmpeg":{"type":["string","null"]},"ffprobe":{"type":["string","null"]},"uv":{"type":["string","null"]},"accel":{"type":"string"},"mailbox_dir":{"type":["string","null"]},"error":{"type":["string","null"]},"worker":{"type":["object","null"],"properties":{"worker_version":{"type":"string"},"nobg_version":{"type":"string"},"torch_version":{"type":"string"},"python_version":{"type":"string"},"devices":{"type":"array","items":{"type":"string"}},"default_device":{"type":"string"},"gpu_name":{"type":["string","null"]}}},"problems":{"type":"array","items":{"type":"string"}}},"required":["resource_dir","data_dir","ffmpeg","ffprobe","uv","accel","worker","problems"]}"#
+
+priv fn hints(read_only: bool, destructive: bool, idempotent: bool, open_world: bool) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(destructive),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(open_world),
+    }
+}
+
+priv fn tool(name: str, description: str, input: str, output: str, move annotations: mcp.Tool.Annotations) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(input)?)
+        .with_output_schema(mcp.JsonObject.parse(output)?)
+        .with_annotations(move annotations)
+}
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        tool("list_models", "List the built-in and added background-removal models and whether each is downloaded. The first call may take minutes while the Python worker installs.", EMPTY_INPUT, MODEL_LIST_OUT, hints(true, false, true, true))?,
+        tool("pull_model", "Download a model's weights ahead of use. Gated models need HF_TOKEN.", PULL_IN, PULL_OUT, hints(false, false, true, true))?,
+        tool("search_models", "Search the Hugging Face Hub for background-removal models that work here.", SEARCH_IN, search_out(), hints(true, false, true, true))?,
+        tool("inspect_model", "Read one Hub repo's size, license and compatibility without downloading it.", REPO_IN, HUB_RESULT, hints(true, false, true, true))?,
+        tool("add_model", "Add a compatible Hub repo to the user's models. Downloads nothing. A repo that could not be checked needs force.", ADD_IN, ADD_OUT, hints(false, false, true, true))?,
+        tool("remove_background", "Remove the background from video or image files, folders or globs and write files with alpha. Can run for many minutes; reports progress.", remove_in(), REMOVE_OUT, hints(false, true, true, true))?,
+        tool("probe_media", "Read the size, frame rate, frame count and audio of a media file.", PROBE_IN, PROBE_OUT, hints(true, false, true, false))?,
+        tool("resolve_timeline", "Read the open DaVinci Resolve timeline. Needs the AutoNobg script running in Resolve.", EMPTY_INPUT, TIMELINE_OUT, hints(true, false, true, false))?,
+        tool("resolve_process_selection", "Remove the background of timeline clips in DaVinci Resolve (item_ids, or the clip under the playhead) and put each result on a track above. Changes the open project.", selection_in(), SELECTION_OUT, hints(false, true, false, true))?,
+        tool("doctor", "Check ffmpeg, ffprobe, uv, the accelerator and the Python worker.", EMPTY_INPUT, DOCTOR_OUT, hints(true, false, true, true))?,
+    ]
+}
+
+/// The whole catalog, validated.
+pub fn build() -> mcp.Catalog fails { mcp.Error } {
+    let resources: Vec<mcp.Resource> = []
+    for f in file_resources() {
+        resources.push(mcp.Resource { uri: f.uri.clone(), name: f.name.clone(), mime_type: .Some(f.mime.clone()) })
+    }
+    let prompt = mcp.Prompt {
+        name: PROMPT_NAME.clone(),
+        description: .Some("Cut a named subject out of a video or image with SAM3."),
+        arguments: [
+            mcp.Prompt.Argument { name: "path", description: .Some("The video or image file."), required: .Some(true) },
+            mcp.Prompt.Argument { name: "subject", description: .Some("What to keep, such as \"the dog\"."), required: .Some(true) },
+        ],
+    }
+    mcp.Catalog.new(tools: tools()?, resources: .Static(move resources), prompts: .Static([prompt]))?
+}

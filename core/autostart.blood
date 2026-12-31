@@ -1,0 +1,170 @@
+/// Registers `autonobg --resolve-watcher` to start at login. Each change is planned as a
+/// list of steps, so a dry run prints exactly what a real one would do.
+namespace core.autostart
+
+const RUN_KEY: str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+const RUN_VALUE: str = "AutoNobgWatcher"
+const LABEL: str = "com.autonobg.watcher"
+const WATCH_ARG: str = "--resolve-watcher"
+
+/// One change to the machine. A command with a guard runs only when the guard succeeds,
+/// which is what makes installing and uninstalling repeatable.
+pub enum Step {
+    Write { path: str, text: str },
+    Delete { path: str },
+    Run { argv: Vec<str>, only_if: Option<Vec<str>> },
+}
+
+/// The per-user places the plans need. Windows needs none, `uid` is for macOS only.
+pub struct Places {
+    home: str = "",
+    config_home: str = "",
+    uid: str = "",
+}
+
+/// Why registration could not be planned or applied.
+pub struct AutostartError {
+    reason: str,
+}
+
+pub fn AutostartError.message(e: AutostartError) -> str {
+    e.reason.clone()
+}
+
+/// The `Run` registry value.
+pub fn windows_command(exe: str) -> str {
+    "\"$exe\" $WATCH_ARG"
+}
+
+priv fn xml(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// The macOS LaunchAgent.
+pub fn plist(exe: str) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push("  <key>Label</key>\n  <string>$LABEL</string>\n")
+    out.push("  <key>ProgramArguments</key>\n  <array>\n    <string>${xml(exe)}</string>\n    <string>$WATCH_ARG</string>\n  </array>\n")
+    out.push("  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n")
+    out
+}
+
+/// `exe` as a quoted `Exec` argument. The quoting rules apply first, then the string
+/// rules of the file, so a backslash is escaped twice. `%` starts a field code.
+priv fn exec_arg(exe: str) -> str {
+    let quoted = exe.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$")
+    "\"${quoted.replace("\\", "\\\\").replace("%", "%%")}\""
+}
+
+/// The Linux XDG autostart entry.
+pub fn desktop_entry(exe: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=AutoNobg watcher\nExec=${exec_arg(exe)} $WATCH_ARG\nTerminal=false\nNoDisplay=true\n"
+}
+
+priv fn desktop_path(places: Places) -> str {
+    let base = if places.config_home.is_empty() { "${places.home}/.config" } else { places.config_home.clone() }
+    "$base/autostart/autonobg-watcher.desktop"
+}
+
+priv fn plist_path(places: Places) -> str {
+    "${places.home}/Library/LaunchAgents/$LABEL.plist"
+}
+
+priv fn agent_loaded(places: Places) -> Vec<str> {
+    ["launchctl", "print", "gui/${places.uid}/$LABEL"]
+}
+
+priv fn bootout(places: Places) -> Step {
+    .Run { argv: ["launchctl", "bootout", "gui/${places.uid}/$LABEL"], only_if: .Some(agent_loaded(places)) }
+}
+
+pub fn install_steps(os: std.os.Os, places: Places, exe: str) -> Vec<Step> {
+    match os {
+        .Windows => [.Run { argv: ["reg", "add", RUN_KEY.clone(), "/v", RUN_VALUE.clone(), "/t", "REG_SZ", "/d", windows_command(exe), "/f"], only_if: .None }],
+        .MacOs => [
+            .Write { path: plist_path(places), text: plist(exe) },
+            // `bootstrap` refuses an agent that is already loaded.
+            bootout(places),
+            .Run { argv: ["launchctl", "bootstrap", "gui/${places.uid}", plist_path(places)], only_if: .None },
+        ],
+        .Linux | .Wasm => [.Write { path: desktop_path(places), text: desktop_entry(exe) }],
+    }
+}
+
+pub fn uninstall_steps(os: std.os.Os, places: Places) -> Vec<Step> {
+    match os {
+        .Windows => [.Run {
+            argv: ["reg", "delete", RUN_KEY.clone(), "/v", RUN_VALUE.clone(), "/f"],
+            only_if: .Some(["reg", "query", RUN_KEY.clone(), "/v", RUN_VALUE.clone()]),
+        }],
+        .MacOs => [bootout(places), .Delete { path: plist_path(places) }],
+        .Linux | .Wasm => [.Delete { path: desktop_path(places) }],
+    }
+}
+
+priv fn command_line(argv: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for a in argv {
+        out.push(if a.contains(" ") || a.contains("\"") { "'$a'" } else { a.clone() })
+    }
+    std.text.join(out, " ")
+}
+
+/// A step as a dry run prints it.
+pub fn describe(step: Step) -> str {
+    match step {
+        .Write { path, text } => "write $path:\n$text",
+        .Delete { path } => "delete $path, if present",
+        .Run { argv, only_if } => {
+            let line = "run: ${command_line(argv)}"
+            if only_if is .Some(guard) { "$line\n  only if this succeeds: ${command_line(guard)}" } else { line }
+        },
+    }
+}
+
+priv fn output_of(argv: Vec<str>) -> str needs { std.sys.Process } fails { AutostartError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    try {
+        std.sys.Process.run(cmd)?.stdout
+    } catch {
+        std.sys.IoError { kind } => fail AutostartError { reason: "cannot run ${argv[0]}: $kind" },
+        std.sys.Nonzero { output } => fail AutostartError { reason: "${command_line(argv)} failed: ${output.stderr.trim()}" },
+    }
+}
+
+/// This user's places for `os`.
+pub fn places(os: std.os.Os) -> Places needs { std.sys.Env, std.sys.Process } fails { AutostartError } {
+    if os is .Windows { return Places {} }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { fail AutostartError { reason: "HOME is not set" } }
+    let uid = if os is .MacOs { output_of(["id", "-u"])?.trim() } else { "" }
+    Places { home, config_home: std.sys.Env.var("XDG_CONFIG_HOME") ?? "", uid }
+}
+
+/// Carries the steps out, stopping at the first failure.
+pub fn apply(steps: Vec<Step>) needs { std.sys.Fs, std.sys.Process } fails { AutostartError } {
+    for step in steps {
+        match step {
+            .Write { path, text } => try {
+                std.sys.Fs.make_dir_all(core.parent(path) ?? ".")?
+                std.sys.write_text(path, text)?
+            } catch {
+                std.sys.IoError { kind } => fail AutostartError { reason: "$path: $kind" },
+            },
+            .Delete { path } => try {
+                if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+            } catch {
+                std.sys.IoError { kind } => fail AutostartError { reason: "$path: $kind" },
+            },
+            .Run { argv, only_if } => {
+                let wanted = if only_if is .Some(guard) { (try output_of(guard)).is_ok() } else { true }
+                if wanted {
+                    let _ = output_of(argv)?
+                }
+            },
+        }
+    }
+}

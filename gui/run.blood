@@ -1,0 +1,159 @@
+/// Opens the window and connects it to the background jobs.
+namespace gui
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+priv const TICK_MS: i64 = 50
+
+priv struct Channels {
+    commands: std.sync.Channel<Command>,
+    probes: std.sync.Channel<(u64, str)>,
+    desk: std.sync.Channel<Command>,
+    hub: std.sync.Channel<Command>,
+    cancel: std.sync.Channel<bool>,
+    events: std.sync.Channel<Event>,
+}
+
+/// Each kind of command has its own thread, so a long run never delays a dialog.
+priv fn send(ch: Channels, move command: Command) {
+    match move command {
+        .Probe { id, path } => { let _ = ch.probes.try_send((id, path.clone())) },
+        .PickFiles => { let _ = ch.desk.try_send(.PickFiles) },
+        .PickFolder => { let _ = ch.desk.try_send(.PickFolder) },
+        .Reveal { path } => { let _ = ch.desk.try_send(.Reveal { path: path.clone() }) },
+        .PickSourceFolder { recursive } => { let _ = ch.desk.try_send(.PickSourceFolder { recursive }) },
+        .Search { seq, query, only_compatible } => { let _ = ch.hub.try_send(.Search { seq, query: query.clone(), only_compatible }) },
+        .Inspect { repo } => { let _ = ch.hub.try_send(.Inspect { repo: repo.clone() }) },
+        .SaveModel { model } => { let _ = ch.hub.try_send(.SaveModel { model: model.clone() }) },
+        .DeleteModel { id } => { let _ = ch.hub.try_send(.DeleteModel { id: id.clone() }) },
+        other => { let _ = ch.commands.try_send(move other) },
+    }
+}
+
+/// Runs `msg` through `update` and carries out what it asks for.
+priv fn apply(mut s: AppState, move msg: Msg, ch: Channels, mut cmds: ui.Cmds<Msg>) {
+    for effect in update(mut s, move msg) {
+        match effect {
+            .Send { command } => send(ch, command.clone()),
+            .CancelRun => { let _ = ch.cancel.try_send(true) },
+            .Quit => cmds.quit(),
+        }
+    }
+}
+
+priv fn default_out_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+    let videos = if std.os.target() is .MacOs { "Movies" } else { "Videos" }
+    core.join(core.join(home, videos), "auto-nobg")
+}
+
+priv fn detect_machine() -> gui.runner.Machine needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        gui.runner.Machine { session: .Some(core.session.Session.open()?) }
+    } catch {
+        e => gui.runner.Machine { session: .None, problem: e.message() },
+    }
+}
+
+priv fn hub_launch(machine: gui.runner.Machine) -> Result<core.worker.Launch, str> {
+    let .Some(session) = machine.session else { return .Err(machine.problem.clone()) }
+    try { .Ok(session.launch()?) } catch { e => .Err(e.message()) }
+}
+
+/// Lets the script in Resolve stop waiting.
+priv fn release_resolve() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move try core.session.open_bridge() {
+        // The window is gone, so a script that does not answer is left to itself.
+        .Ok(found) => {
+            let bridge = move found
+            let _ = try core.bridge.call(mut bridge, "Exit", "{}", std.time.millis(5000))
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Opens the window and returns when it closes: 0, or 2 when no window could be opened.
+/// The caller's `main` provides the services, so that this package needs no `ffi`.
+pub fn run(move options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
+    let resolve = options.resolve
+    let machine = detect_machine()
+    let registry: Option<gui.hub_worker.Paths> = if machine.session is .Some(session) { .Some(gui.hub_worker.paths(session.setup)) } else { .None }
+    let (models, registry_problem): (Vec<gui.ModelChoice>, Option<str>) = if registry is .Some(at) { gui.hub_worker.load(at) } else { ([], .None) }
+    let launch = hub_launch(machine)
+    let hf_token = !(std.sys.Env.var("HF_TOKEN") ?? "").is_empty()
+    let (state, effects) = init(move options, move models, default_out_dir(), hf_token)
+    if registry_problem is .Some(why) { state.notice = Notice { tone: .Bad, text: why.clone() } }
+    if machine.session.is_none() { state.notice = Notice { tone: .Bad, text: machine.problem.clone() } }
+    let ch = Channels {
+        commands: std.sync.Channel.new<Command>(0),
+        probes: std.sync.Channel.new<(u64, str)>(0),
+        desk: std.sync.Channel.new<Command>(0),
+        hub: std.sync.Channel.new<Command>(0),
+        cancel: std.sync.Channel.new<bool>(0),
+        events: std.sync.Channel.new<Event>(0),
+    }
+    for effect in effects {
+        if effect is .Send { command } { send(ch, command.clone()) }
+    }
+    let code: u8 = 0
+    let environment = std.sys.Env.snapshot()
+    scope {
+        let prober = fork { gui.runner.probe_files(machine, ch.probes, ch.events) }
+        // The process environment may not be read from another thread; a copy may.
+        let worker = fork {
+            provide { std.sys.Env.Fixed(environment.clone()) } {
+                gui.runner.work(machine, ch.commands, ch.cancel, ch.events)
+            }
+        }
+        let desk = fork { gui.desk.serve(ch.desk, ch.events) }
+        let hub = fork {
+            provide { std.sys.Env.Fixed(environment.clone()) } {
+                gui.hub_worker.serve(launch, registry, ch.hub, ch.events)
+            }
+        }
+        let runner = ui.app.Runner.open<Win, Msg>()
+        defer runner.close()
+        while runner.next(
+            mut state,
+            { _, mut shell =>
+                shell.window(.Main, "auto-nobg", 980.0, 680.0)
+                shell.on_close(.Quit)
+                shell.every("tick", std.time.millis(TICK_MS), .Tick)
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds =>
+                if msg is .Tick {
+                    apply(mut s, .Tick, ch, mut cmds)
+                    loop {
+                        match ch.events.try_recv() {
+                            .Ok(event) => apply(mut s, .Worker { event: move event }, ch, mut cmds),
+                            .Err(_) => break,
+                        }
+                    }
+                } else {
+                    apply(mut s, move msg, ch, mut cmds)
+                }
+            },
+        ) {}
+        if runner.open_error_count() > 0 { code = 2 }
+        let _ = ch.cancel.try_send(true)
+        std.sync.Channel.close(ch.commands)
+        std.sync.Channel.close(ch.probes)
+        std.sync.Channel.close(ch.desk)
+        std.sync.Channel.close(ch.hub)
+        hub.join_ok()
+        desk.join_ok()
+        prober.join_ok()
+        worker.join_ok()
+    }
+    if resolve { release_resolve() }
+    let Channels { commands, probes, desk, hub, cancel, events } = move ch
+    commands.release()
+    probes.release()
+    desk.release()
+    hub.release()
+    cancel.release()
+    events.release()
+    code
+}

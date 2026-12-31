@@ -1,0 +1,250 @@
+namespace core.worker
+
+priv fn fake() -> Launch {
+    Launch { program: "python", args: ["core/testdata/fake_worker.py"], env: [("AUTONOBG_TEST_MARKER", "set")] }
+}
+
+priv fn job(mut c: WorkerClient, job_id: str, mut seen: Vec<str>, cancel_after_progress: bool) -> str fails { WorkerError } {
+    call(mut c, "job.run", "{\"job_id\":\"$job_id\"}", { event =>
+        match event {
+            .Progress { progress } => {
+                seen.push("progress ${progress.done}")
+                cancel_after_progress
+            },
+            .Log { message } => {
+                seen.push("log $message")
+                false
+            },
+            .Done { .. } => false,
+        }
+    })?
+}
+
+priv fn session(mut c: WorkerClient, mut seen: Vec<str>) -> (str, str) fails { WorkerError } {
+    let hello = call(mut c, "hello", "{}", { _ => false })?
+    let result = job(mut c, "j1", mut seen, false)?
+    (hello, result)
+}
+
+priv fn cancelled_kind(mut c: WorkerClient, mut seen: Vec<str>) -> str {
+    try {
+        let _ = job(mut c, "cancel-me", mut seen, true)?
+        "not cancelled"
+    } catch {
+        e => match e {
+            .Remote { error } => error.kind.name(),
+            _ => e.message(),
+        },
+    }
+}
+
+priv fn death_message(mut c: WorkerClient, mut seen: Vec<str>) -> str {
+    try {
+        let _ = job(mut c, "die", mut seen, false)?
+        "survived"
+    } catch {
+        e => e.message(),
+    }
+}
+
+priv fn impatient() -> Launch {
+    let launch = fake()
+    launch.env.push(("AUTONOBG_WORKER_STALL_S", "1"))
+    launch
+}
+
+priv fn outcome_of(mut c: WorkerClient, job_id: str, mut seen: Vec<str>) -> str {
+    try {
+        let _ = job(mut c, job_id, mut seen, false)?
+        "finished"
+    } catch {
+        e => e.message(),
+    }
+}
+
+@tag("process")
+test "a silent but living worker times out, and stays given up on" {
+    provide { std.sys.Host } {
+        let c = start(impatient())?
+        let seen: Vec<str> = []
+        let first = outcome_of(mut c, "hang", mut seen)
+        let second = outcome_of(mut c, "j2", mut seen)
+        shutdown(move c)
+        assert first.starts_with("the worker sent nothing for 1 s")
+        assert first.contains("AUTONOBG_WORKER_STALL_S")
+        assert second.starts_with("the worker sent nothing for 1 s")
+        assert seen == ["progress 1"]
+    }
+}
+
+@tag("process")
+test "the limit is on silence between lines, not on the whole job" {
+    provide { std.sys.Host } {
+        // Three 1.2 s gaps outlast a 3 s limit, with room for a loaded machine.
+        let launch = fake()
+        launch.env.push(("AUTONOBG_WORKER_STALL_S", "3"))
+        let c = start(launch)?
+        let seen: Vec<str> = []
+        let outcome = outcome_of(mut c, "slow", mut seen)
+        shutdown(move c)
+        assert outcome == "finished"
+        assert seen == ["progress 1", "progress 2", "progress 3"]
+    }
+}
+
+test "inference is given less silence than setup, more per batched frame, unless overridden" {
+    assert stall_limit_s(.None, false, 8) == 600
+    assert stall_limit_s(.None, true, 1) == 120
+    assert stall_limit_s(.None, true, 0) == 120
+    assert stall_limit_s(.None, true, 8) == 960
+    assert stall_limit_s(.Some(7), false, 1) == 7
+    assert stall_limit_s(.Some(7), true, 8) == 7
+}
+
+priv fn run_job_outcome(mut c: WorkerClient, job_id: str) -> str {
+    let params = core.job.RunParams {
+        job_id: job_id.clone(), model_id: "fake", prompt: .None, device: "cpu", batch_size: 1, half: false,
+        refine_foreground: false, temporal_smooth: 0.0, width: 2, height: 2, frames: 1, decode_argv: [], outputs: [],
+    }
+    try {
+        let _ = run_job(mut c, params, { _ => false })?
+        "finished"
+    } catch {
+        e => e.message(),
+    }
+}
+
+@tag("process")
+test "a stalled job is cancelled and given time to clean up" {
+    provide { std.sys.Host } {
+        let c = start(impatient())?
+        let outcome = run_job_outcome(mut c, "stall-until-cancelled")
+        shutdown(move c)
+        assert outcome.starts_with("the worker sent nothing for 1 s")
+        assert outcome.contains("cleaned up after job.cancel")
+    }
+}
+
+@tag("process")
+test "stderr output counts as life outside inference" {
+    provide { std.sys.Host } {
+        let c = start(impatient())?
+        let seen: Vec<str> = []
+        let outcome = outcome_of(mut c, "busy-stderr", mut seen)
+        shutdown(move c)
+        assert outcome == "finished"
+    }
+}
+
+@tag("process")
+test "hello, progress, log and result through a real child" {
+    provide { std.sys.Host } {
+        let c = start(fake())?
+        let seen: Vec<str> = []
+        let outcome = try session(mut c, mut seen)
+        shutdown(move c)
+        let .Ok(answers) = outcome else {
+            assert false
+            return
+        }
+        assert answers.0.contains("\"marker\": \"set\"")
+        let hello = std.json.decode<Hello>(answers.0)?
+        assert hello.default_device == "cpu"
+        assert hello.gpu_name.is_none()
+        assert answers.1.contains("\"outputs\": [\"a.mov\"]")
+        assert seen == ["log using the CPU", "progress 1", "progress 2", "progress 3"]
+    }
+}
+
+@tag("process")
+test "cancel reaches a running job" {
+    provide { std.sys.Host } {
+        let c = start(fake())?
+        let seen: Vec<str> = []
+        let kind = cancelled_kind(mut c, mut seen)
+        shutdown(move c)
+        assert kind == "CANCELLED"
+        assert seen == ["progress 1"]
+    }
+}
+
+@tag("process")
+test "a dead worker reports its stderr" {
+    provide { std.sys.Host } {
+        let c = start(fake())?
+        let seen: Vec<str> = []
+        let message = death_message(mut c, mut seen)
+        shutdown(move c)
+        assert message.contains("the worker fell over")
+    }
+}
+
+@tag("process")
+test "a missing program is a spawn error" {
+    provide { std.sys.Host } {
+        try {
+            let c = start(Launch { program: "autonobg-no-such-program", args: [] })?
+            shutdown(move c)
+            assert false
+        } catch {
+            e => assert e.message().starts_with("could not start the worker"),
+        }
+    }
+}
+
+test "environment overlay replaces keys without case and drops nameless ones" {
+    let got = merged_env([("Path", "a"), ("", "=C:"), ("uv_project_environment", "old")], [("UV_PROJECT_ENVIRONMENT", "new")])
+    assert got == ["Path=a", "UV_PROJECT_ENVIRONMENT=new"]
+}
+
+priv fn failure_of(mut c: WorkerClient, query: str) -> str {
+    try {
+        let _ = search(mut c, query, 20, true)?
+        "answered"
+    } catch {
+        e => e.message(),
+    }
+}
+
+priv struct Answers {
+    compatible: Vec<core.models.HubResult>,
+    all: Vec<core.models.HubResult>,
+    one: Vec<core.models.HubResult>,
+    found: core.models.HubResult,
+}
+
+priv fn browse(mut c: WorkerClient) -> Answers fails { WorkerError } {
+    Answers {
+        compatible: search(mut c, "matte", 20, true)?,
+        all: search(mut c, "matte", 20, false)?,
+        one: search(mut c, "matte", 1, true)?,
+        found: inspect(mut c, "acme/matte-hr")?,
+    }
+}
+
+@tag("process")
+test "search and inspect come back typed" {
+    provide { std.sys.Host } {
+        let c = start(fake())?
+        let outcome = try browse(mut c)
+        let offline = failure_of(mut c, "offline")
+        let garbled = failure_of(mut c, "garbled")
+        shutdown(move c)
+        let .Ok(answers) = outcome else {
+            assert false
+            return
+        }
+        let compatible = answers.compatible
+        let all = answers.all
+        let one = answers.one
+        let found = answers.found
+        assert compatible.len() == 2 && all.len() == 3 && one.len() == 1
+        assert compatible[0].model_id == "hf:acme/matte-hr" && compatible[0].compat == core.models.Compat.Verified
+        assert compatible[0].size_bytes.is_none() && compatible[0].loader == .Some("auto")
+        assert compatible[1].gated && compatible[1].prompts
+        assert all[2].compat == core.models.Compat.Unknown && all[2].loader.is_none()
+        assert found.size_bytes == .Some(885000000) && found.license == .Some("mit") && found.description.is_none()
+        assert offline == "DOWNLOAD_FAILED: no network"
+        assert garbled.contains("unreadable models.search")
+    }
+}

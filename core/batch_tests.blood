@@ -1,0 +1,249 @@
+namespace core.batch
+
+priv fn entry(name: str, kind: std.sys.FileKind) -> std.sys.DirEntry {
+    std.sys.DirEntry { name: name.clone(), kind, hidden: false }
+}
+
+priv fn options(out_dir: str, formats: Vec<core.ffmpeg.OutputKind>) -> core.job.JobOptions {
+    core.job.JobOptions { model_id: "m", formats: formats.clone(), out_dir: out_dir.clone() }
+}
+
+priv fn touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(core.parent(path) ?? ".")?
+    std.sys.write_text(path, "x")?
+}
+
+priv fn names(found: Vec<Found>, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in found {
+        match f {
+            .Input { path } => out.push(path.replace(root, "").replace("\\", "/")),
+            .Missing { path, reason } => out.push("! ${path.replace(root, "").replace("\\", "/")}: $reason"),
+        }
+    }
+    out
+}
+
+priv fn planned(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in p.items {
+        let what = match item.action {
+            .Run => "run",
+            .Skip { .. } => "skip",
+            .Reject { .. } => "reject",
+        }
+        out.push("${item.stem} $what")
+    }
+    out
+}
+
+priv fn plan_of(found: Vec<Found>, move opts: core.job.JobOptions, skip: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    try { planned(plan(found, move opts, skip)?) } catch { e => [e.message.clone()] }
+}
+
+test "globs match one component" {
+    assert glob_match("*.mp4", "a.mp4") && glob_match("clip_??.mov", "clip_01.mov") && glob_match("*a*b*", "xxaxxbx")
+    assert glob_match("s[0-9].png", "s7.png") && glob_match("s[!0-9].png", "sa.png") && glob_match("a[", "a[")
+    assert glob_match("é?", "éé")
+    assert !glob_match("*.mp4", "a.mov") && !glob_match("s[0-9]", "sa") && !glob_match("a?", "a") && !glob_match("", "a")
+}
+
+test "a killed job's staging files are never inputs" {
+    let entries: Vec<std.sys.DirEntry> = [
+        entry(".a_nobg.partial.mov", .File), entry(".a_nobg_png.partial", .Dir), entry("b.mp4", .File),
+    ]
+    let listed = sort_listing("in", entries, "out")
+    assert listed.files == [core.join("in", "b.mp4")] && listed.folders.is_empty()
+}
+
+test "a folder gives its media, without hidden files or its own outputs" {
+    let entries: Vec<std.sys.DirEntry> = [
+        entry("a.MP4", .File), entry("b.png", .File), entry("notes.txt", .File), entry(".hidden.mp4", .File),
+        entry("a_nobg.mov", .File), entry("sub", .Dir), entry("out", .Dir),
+    ]
+    let apart = sort_listing("in", entries, core.join("in", "out"))
+    assert apart.files == [core.join("in", "a.MP4"), core.join("in", "b.png"), core.join("in", "a_nobg.mov")]
+    assert apart.folders == [core.join("in", "sub")]
+    let same = sort_listing("in", entries, "in")
+    assert same.files == [core.join("in", "a.MP4"), core.join("in", "b.png")]
+}
+
+// The skip tests make real media: ffmpeg and ffprobe have to be on PATH.
+
+priv fn ffmpeg(args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-v", "error", "-y"] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => assert false,
+        std.sys.Nonzero { .. } => assert false,
+    }
+}
+
+/// `seconds` of 24 fps test video.
+priv fn video(path: str, seconds: str) needs { std.sys.Process } {
+    ffmpeg(["-f", "lavfi", "-i", "testsrc2=duration=$seconds:size=64x64:rate=24", "-pix_fmt", "yuv420p", path.clone()])
+}
+
+/// Cuts a file off half way, as a killed encoder leaves it.
+priv fn truncate(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.sys.Fs.write(path, bytes.slice(0, bytes.len() / 2))?
+}
+
+priv fn done(out: str, input: str, kind: core.ffmpeg.OutputKind) -> bool needs { std.sys.Fs, std.sys.Process } {
+    finished_outputs("ffprobe", out, input, "c", [kind]).is_some()
+}
+
+test "a movie counts as done only when it is whole" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-skip")?.keep()
+        let input = core.join(root, "c.mp4")
+        video(input, "1")
+        for kind in [core.ffmpeg.OutputKind.ProRes4444, .Matte] {
+            let path = core.ffmpeg.output_path(root, "c", kind, false)
+            assert !done(root, input, kind)
+            video(path, "0.5")
+            assert !done(root, input, kind)
+            video(path, "1")
+            assert done(root, input, kind)
+            truncate(path)?
+            assert !done(root, input, kind)
+        }
+    }
+}
+
+test "a PNG sequence needs every frame, whole" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-skip")?.keep()
+        let input = core.join(root, "c.mp4")
+        video(input, "1")
+        let dir = core.join(root, "c_nobg_png")
+        std.sys.Fs.make_dir_all(dir)?
+        ffmpeg(["-i", input.clone(), "-start_number", "0", core.join(dir, "c_nobg_%06d.png")])
+        assert done(root, input, .PngSeq)
+        let last = core.join(dir, "c_nobg_000023.png")
+        truncate(last)?
+        assert !done(root, input, .PngSeq)
+        std.sys.Fs.remove(last)?
+        assert !done(root, input, .PngSeq)
+    }
+}
+
+test "the expected length is what the source holds, not what its container claims" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-skip")?.keep()
+        // Two seconds of audio over one of video, and no frame count in an mkv.
+        let input = core.join(root, "c.mkv")
+        ffmpeg(["-f", "lavfi", "-i", "testsrc2=duration=1:size=64x64:rate=24", "-f", "lavfi", "-i", "sine=duration=2", "-pix_fmt", "yuv420p", input.clone()])
+        video(core.join(root, "c_nobg.mov"), "1")
+        assert done(root, input, .ProRes4444)
+    }
+}
+
+test "only the final file makes an input done" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-skip")?.keep()
+        let input = core.join(root, "c.mp4")
+        video(input, "1")
+        video(core.ffmpeg.staging_path(root, "c", .ProRes4444, false), "1")
+        assert !done(root, input, .ProRes4444)
+    }
+}
+
+test "a still image is done when its one frame is" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-skip")?.keep()
+        let input = core.join(root, "c.png")
+        ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", input.clone()])
+        assert !done(root, input, .PngSeq)
+        let out = core.join(root, "c_nobg.png")
+        ffmpeg(["-i", input.clone(), "-frames:v", "1", out.clone()])
+        assert done(root, input, .PngSeq)
+        truncate(out)?
+        assert !done(root, input, .PngSeq)
+    }
+}
+
+test "the summary counts each ending, and only done and skipped succeed" {
+    let ok = summarize("m", [ItemReport { input: "a", status: .Done }, ItemReport { input: "b", status: .Skipped }])
+    assert ok.total == 2 && ok.done == 1 && ok.skipped == 1 && ok.exit_code() == 0
+    for status in [ItemStatus.Failed, .Cancelled, .NotRun] {
+        assert summarize("m", [ItemReport { input: "a", status: .Done }, ItemReport { input: "b", status }]).exit_code() == 1
+    }
+    assert std.json.encode(ok).contains("\"status\":\"skipped\"")
+}
+
+test "files, folders and globs expand in order, each file once" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-batch")?.keep()
+        for file in ["in/b.mp4", "in/a.mov", "in/skip.txt", "in/sub/b.mp4", "in/sub/deep/c.png", "in/take [1].mp4", "empty/readme.md"] {
+            touch(core.join(root, file))?
+        }
+        let out = core.join(root, "out")
+        let dir = core.join(root, "in")
+        assert names(expand([dir.clone()], false, out), root) == ["/in/a.mov", "/in/b.mp4", "/in/take [1].mp4"]
+        assert names(expand([dir.clone()], true, out), root) == ["/in/a.mov", "/in/b.mp4", "/in/take [1].mp4", "/in/sub/b.mp4", "/in/sub/deep/c.png"]
+        let mixed: Vec<str> = [core.join(dir, "*.mp4"), core.join(dir, "b.mp4"), core.join(dir, "take [1].mp4")]
+        assert names(expand(mixed, false, out), root) == ["/in/b.mp4", "/in/take [1].mp4"]
+        assert names(expand([core.join(dir, core.join("s*", "*.mp4"))], false, out), root) == ["/in/sub/b.mp4"]
+        assert names(expand([core.join(dir, core.join("**", "*.png"))], false, out), root) == ["/in/sub/deep/c.png"]
+        let missing: Vec<str> = [core.join(root, "nope.mp4"), core.join(dir, "*.avi"), core.join(root, "empty")]
+        assert names(expand(missing, false, out), root) == ["! /nope.mp4: file not found", "! /in/*.avi: no videos or images match", "! /empty: no videos or images in this folder"]
+    }
+}
+
+test "a plan names across the whole batch and skips what is complete" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-plan")?.keep()
+        let out = core.join(root, "out")
+        let first = core.join(root, "clip.mp4")
+        let second = core.join(core.join(root, "sub"), "clip.mp4")
+        std.sys.Fs.make_dir_all(core.join(root, "sub"))?
+        std.sys.Fs.make_dir_all(out)?
+        video(first, "1")
+        video(second, "1")
+        let found = expand([first, second, core.join(root, "gone.mp4")], false, out)
+        let skip: Option<str> = .Some("ffprobe")
+        assert plan_of(found, options(out, [.ProRes4444]), .None) == ["clip run", "clip_2 run", " reject"]
+        let output = core.join(out, "clip_2_nobg.mov")
+        video(output, "1")
+        assert plan_of(found, options(out, [.ProRes4444]), skip) == ["clip run", "clip_2 skip", " reject"]
+        assert plan_of(found, options(out, [.ProRes4444]), .None) == ["clip run", "clip_2 run", " reject"]
+        assert plan_of(found, options(out, [.ProRes4444, .Matte]), skip) == ["clip run", "clip_2 run", " reject"]
+        truncate(output)?
+        assert plan_of(found, options(out, [.ProRes4444]), skip) == ["clip run", "clip_2 run", " reject"]
+    }
+}
+
+test "an output may not overwrite an input" {
+    let inputs: Vec<str> = ["/v/clip.mp4", "/v/Clip_nobg.mov"]
+    let stems = stems_for(inputs)
+    assert stems == ["clip", "Clip_nobg"]
+    assert clobbered_input(inputs, stems, "/v", [.ProRes4444]) == .Some("/v/Clip_nobg.mov")
+    assert clobbered_input(inputs, stems, "/out", [.ProRes4444]).is_none()
+}
+
+@tag("process")
+test "a run returns when a job takes the worker down, and carries on with another" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("autonobg-run")?.keep()
+        let inputs: Vec<str> = [core.join(root, "a.mp4"), core.join(root, "die.mp4"), core.join(root, "c.mp4")]
+        for path in inputs { video(path, "1") }
+        let found = expand(inputs, false, root)
+        let p = plan(found, options(root, [.Matte]), .None)?
+        let tools: core.pipeline.Tools = .{ ffmpeg: "ffmpeg", ffprobe: "ffprobe" }
+        let run = Progressed {}
+        let workers: u64 = 0
+        while run.results.len() < p.items.len() {
+            let w = core.worker.start(.{ program: "python", args: ["core/testdata/fake_worker.py"] })?
+            workers += 1
+            run_on(mut w, tools, p, false, mut run, { _ => false })
+            core.worker.shutdown(move w)
+        }
+        let ended: Vec<ItemStatus> = []
+        for r in run.results { ended.push(r.status) }
+        assert ended == [ItemStatus.Done, .Failed, .Done]
+        assert workers == 2
+    }
+}

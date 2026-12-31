@@ -1,0 +1,18 @@
+[project]
+name = "auto-nobg-e2e"
+version = "0.1.0"
+description = "End-to-end tests that drive the built autonobg binary, the worker and the Resolve script"
+requires-python = ">=3.10"
+dependencies = ["pytest", "pillow", "numpy"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["."]
+addopts = "-rs"
+markers = [
+    "slow: needs real model weights (deselect with -m \"not slow\")",
+    "gui: opens a window on the desktop",
+]

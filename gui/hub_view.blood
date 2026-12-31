@@ -1,0 +1,137 @@
+/// The Hub search panel, shown where the queue is.
+namespace gui
+
+priv fn paint_lock(mut c: ui.canvas.Ctx) {
+    let ink = gui.theme.color(0xe8b86a)
+    c.arc(ui.canvas.Pt.new(6.0, 5.0), 2.6, 3.1415927, 6.2831853, ui.canvas.StrokeStyle { width: 1.6, ink })
+    let body = ui.canvas.StrokeStyle { width: 6.0, ink }
+    c.line(ui.canvas.Pt.new(2.0, 9.0), ui.canvas.Pt.new(10.0, 9.0), body)
+}
+
+priv fn lock_icon(mut v: ui.View<Msg>, key: str) {
+    v.canvas_static(key, ui.Size { w: 12.0, h: 13.0 }) { mut c => paint_lock(mut c) }
+    v.describe_label("gated")
+}
+
+priv fn compat_chip(mut v: ui.View<Msg>, compat: core.models.Compat) {
+    match compat {
+        .Verified => gui.widgets.pill(mut v, "compat", "verified", gui.theme.BONE, gui.theme.ARTERY, 0.7),
+        .Compatible => gui.widgets.pill(mut v, "compat", "compatible", gui.theme.BONE, gui.theme.ARTERY, 0.3),
+        .Likely => gui.widgets.pill(mut v, "compat", "untested", gui.theme.BONE, gui.theme.BLOOD, 0.45),
+        .Unknown => gui.widgets.pill(mut v, "compat", "unknown", gui.theme.ASH, gui.theme.ASH, 0.08),
+        .Incompatible => gui.widgets.pill(mut v, "compat", "incompatible", gui.theme.ASH, gui.theme.ASH, 0.2),
+    }
+}
+
+/// "Built in" or "Added" when the picker already lists `found`.
+priv fn listed(s: AppState, found: core.models.HubResult) -> Option<str> {
+    let repo = std.text.ascii_lower_str(found.repo)
+    for m in s.models {
+        if m.id == found.model_id || std.text.ascii_lower_str(m.repo) == repo {
+            return .Some(if m.user { "Added" } else { "Built in" })
+        }
+    }
+    .None
+}
+
+priv fn row_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(gui.theme.color(gui.theme.VOID)),
+        border_w: 1.0,
+        border: .Some(gui.theme.color(gui.theme.SCAB)),
+        radius: 10.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 },
+    })
+}
+
+priv fn result_row(s: AppState, model: core.models.HubResult, mut v: ui.View<Msg>) {
+    let st = row_style(mut v)
+    v.row("repo-${model.repo}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true })
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: clip }) { mut v =>
+            v.row("name", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                gui.widgets.label(mut v, "repo", ellipsize(model.repo, 40), 13.0, ui.FACE_SEMIBOLD, gui.theme.BONE)
+                if model.gated { lock_icon(mut v, "lock") }
+            }
+            let gated = if model.gated { "  ·  gated" } else { "" }
+            gui.widgets.label(mut v, "stats", "${count_text(model.downloads)} downloads  ·  ${count_text(model.likes)} likes$gated", 11.5, ui.FACE_REGULAR, gui.theme.ASH)
+            if model.reason is .Some(why) {
+                // The clause before a ";" is the cause; the advice after it does not fit.
+                gui.widgets.label(mut v, "reason", ellipsize(why.split(";")[0], 70), 11.5, ui.FACE_REGULAR, gui.theme.ASH)
+            }
+        }
+        compat_chip(mut v, model.compat)
+        let have = listed(s, model)
+        let text: str = if have is .Some(t) { t.clone() } else { "Add" }
+        gui.widgets.button(mut v, "add", text, .Secondary, have.is_none() && gui.addable(model), .Fixed { pt: 70.0 }, 28.0, .AskAdd { repo: model.repo.clone() })
+    }
+}
+
+priv fn confirm_step(confirm: Confirm, mut v: ui.View<Msg>) {
+    let st = row_style(mut v)
+    v.col("confirm", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v =>
+        gui.widgets.label(mut v, "repo", ellipsize(confirm.repo, 56), 15.0, ui.FACE_BOLD, gui.theme.BONE)
+        if confirm.error is .Some(why) {
+            gui.widgets.label(mut v, "error", ellipsize(why, 74), 12.0, ui.FACE_REGULAR, gui.theme.FLARE)
+        } else if confirm.model is .Some(model) {
+            let size = if model.size_bytes is .Some(n) { gui.runner.size_text(n) } else { "unknown" }
+            let license = if model.license is .Some(l) { l.clone() } else { "not stated" }
+            v.row("facts", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                compat_chip(mut v, model.compat)
+                gui.widgets.label(mut v, "size", "Download: $size", 12.5, ui.FACE_SEMIBOLD, gui.theme.BONE)
+                gui.widgets.label(mut v, "license", "License: $license", 12.5, ui.FACE_SEMIBOLD, gui.theme.BONE)
+            }
+            if model.description is .Some(text) {
+                gui.widgets.label(mut v, "about", ellipsize(text.replace("\n", " "), 76), 12.0, ui.FACE_REGULAR, gui.theme.ASH)
+            }
+            if model.gated {
+                gui.widgets.label(mut v, "gated", "Gated: accept the license on Hugging Face and set HF_TOKEN.", 12.0, ui.FACE_SEMIBOLD, 0xe8b86a)
+            }
+            if model.reason is .Some(why) {
+                let lead = if gui.addable(model) { "Not checked" } else { "Cannot be added" }
+                gui.widgets.label(mut v, "why", ellipsize("$lead: $why", 76), 12.0, ui.FACE_SEMIBOLD, gui.theme.FLARE)
+            }
+        } else {
+            v.row("wait", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 16.0, gui.theme.color(gui.theme.FLARE))
+                gui.widgets.label(mut v, "l", "Reading the model's size and license...", 12.0, ui.FACE_REGULAR, gui.theme.ASH)
+            }
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let ready = !confirm.saving && (if confirm.model is .Some(model) { gui.addable(model) } else { false })
+            let unchecked = if confirm.model is .Some(model) { model.compat == core.models.Compat.Unknown } else { false }
+            gui.widgets.button(mut v, "yes", if unchecked { "Add anyway" } else { "Add model" }, .Primary, ready, .Hug, 32.0, .ConfirmAdd)
+            gui.widgets.button(mut v, "back", "Back to results", .Quiet, true, .Hug, 32.0, .BackToResults)
+        }
+    }
+}
+
+priv fn hub_panel(s: AppState, mut v: ui.View<Msg>) {
+    let panel = panel_style(mut v)
+    v.col("hub", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: panel }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            gui.widgets.heading(mut v, "heading", "HUGGING FACE HUB")
+            if s.hub.loading { ui.kit.spinner(mut v, "spin", 14.0, gui.theme.color(gui.theme.FLARE)) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            gui.widgets.chip(mut v, "all", "Show all", s.hub.show_all, true, .ToggleShowAll)
+            gui.widgets.button(mut v, "close", "Back to queue", .Quiet, true, .Hug, 24.0, .CloseHub)
+        }
+        if s.hub.confirm is .Some(confirm) {
+            confirm_step(confirm, mut v)
+        } else {
+            gui.widgets.input(mut v, "query", "Search background removal models", s.hub.query) { move text => Msg.SetHubQuery { text: move text } }
+            let found = s.hub.visible()
+            if s.hub.error is .Some(why) {
+                gui.widgets.label(mut v, "error", "Search failed", 14.0, ui.FACE_SEMIBOLD, gui.theme.FLARE)
+                gui.widgets.label(mut v, "why", ellipsize(why, 78), 12.0, ui.FACE_REGULAR, gui.theme.ASH)
+            } else if found.is_empty() {
+                let text = if s.hub.loading { "Searching. The first search starts the worker." } else { "No compatible models found." }
+                gui.widgets.label(mut v, "none", text, 12.5, ui.FACE_REGULAR, gui.theme.ASH)
+            } else {
+                v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    for model in found { result_row(s, model, mut v) }
+                }
+            }
+        }
+    }
+}

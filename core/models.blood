@@ -1,0 +1,386 @@
+/// The model registry: the built-in `models.json`, the user's `models.user.json`, and
+/// `hf:owner/name` references to any other repo on the Hub.
+namespace core.models
+
+/// Where an entry came from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModelSource {
+    @std.Json(rename: "builtin")
+    BuiltIn,
+    @std.Json(rename: "user")
+    User,
+    /// Named directly by an `hf:` reference, in neither registry.
+    @std.Json(rename: "hub")
+    Hub,
+}
+
+/// How sure we are that nobg can load a repo (docs/protocol.md, `models.search`).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Compat {
+    @std.Json(rename: "verified")
+    Verified,
+    @std.Json(rename: "compatible")
+    Compatible,
+    @std.Json(rename: "likely")
+    Likely,
+    @std.Json(rename: "unknown")
+    Unknown,
+    @std.Json(rename: "incompatible")
+    Incompatible,
+}
+
+pub fn Compat.name(c: Compat) -> str {
+    match c {
+        .Verified => "verified",
+        .Compatible => "compatible",
+        .Likely => "likely",
+        .Unknown => "unknown",
+        .Incompatible => "incompatible",
+    }
+}
+
+pub fn ModelSource.name(s: ModelSource) -> str {
+    match s {
+        .BuiltIn => "builtin",
+        .User => "user",
+        .Hub => "hub",
+    }
+}
+
+/// One registry entry. `id` is what the worker gets: a `models.json` id for a built-in,
+/// `hf:owner/name` for a user or Hub model.
+@derive(std.Json)
+pub struct Model {
+    id: str,
+    name: str,
+    hf_repo: str = "",
+    loader: str = "",
+    gated: bool = false,
+    resolution: u64 = 0,
+    prompts: bool = false,
+    params: str = "",
+    license: str = "",
+    description: str = "",
+    hidden: bool = false,
+    source: ModelSource = .BuiltIn,
+    compat: Compat = .Unknown,
+}
+
+/// The parsed registry.
+@derive(std.Json)
+pub struct Manifest {
+    version: u64,
+    @std.Json(rename: "default")
+    default_id: str,
+    models: Vec<Model>,
+}
+
+/// One `models.search` result, or the `models.inspect` answer, which adds the last
+/// three fields.
+@derive(std.Json)
+pub struct HubResult {
+    repo: str,
+    model_id: str,
+    downloads: u64 = 0,
+    likes: u64 = 0,
+    tags: Vec<str> = [],
+    pipeline_tag: Option<str> = .None,
+    gated: bool = false,
+    loader: Option<str> = .None,
+    compat: Compat = .Unknown,
+    /// Why `compat` is `unknown` or `incompatible`.
+    reason: Option<str> = .None,
+    prompts: bool = false,
+    last_modified: Option<str> = .None,
+    size_bytes: Option<u64> = .None,
+    license: Option<str> = .None,
+    description: Option<str> = .None,
+}
+
+/// What a `--model` value or a `model_id` names.
+pub enum ModelRef {
+    Builtin { id: str },
+    Hub { repo: str },
+}
+
+/// Why the registry or a model id was refused.
+pub enum ModelError {
+    Unreadable { reason: str },
+    /// The user registry exists but cannot be used. Nothing overwrites it.
+    BadUserFile { path: str, reason: str },
+    WriteFailed { path: str, reason: str },
+    Unknown { id: str },
+    BadRef { text: str },
+    FakeNotAllowed,
+    Incompatible { repo: str, reason: str },
+    /// Nothing is known about it, so adding it takes an explicit yes.
+    Unverified { repo: str, reason: str },
+    AlreadyBuiltIn { repo: str, id: str },
+    BuiltInModel { id: str },
+    NotAdded { id: str },
+}
+
+/// The message to show for `e`.
+pub fn ModelError.message(e: ModelError) -> str {
+    match e {
+        .Unreadable { reason } => "cannot read models.json: $reason",
+        .BadUserFile { path, reason } => "cannot use $path: $reason (fix or move the file)",
+        .WriteFailed { path, reason } => "cannot write $path: $reason",
+        .Unknown { id } => "unknown model '$id' (see `autonobg models list`)",
+        .BadRef { text } => "'$text' is not a Hugging Face repo; use hf:owner/name",
+        .FakeNotAllowed => "model 'fake' needs AUTONOBG_ALLOW_FAKE=1",
+        .Incompatible { repo, reason } => "$repo is not a nobg-compatible model: $reason",
+        .Unverified { repo, reason } => "$repo could not be checked: $reason. Force the add to save it anyway",
+        .AlreadyBuiltIn { repo, id } => "$repo is already built in as '$id'",
+        .BuiltInModel { id } => "'$id' is built in and cannot be removed",
+        .NotAdded { id } => "'$id' is not in your models",
+    }
+}
+
+/// Parses the text of `models.json`.
+pub fn parse(json: str) -> Manifest fails { ModelError } {
+    let m: Manifest = try {
+        std.json.decode<Manifest>(json)?
+    } catch {
+        std.json.Bad { .. } => fail ModelError.Unreadable { reason: "not a valid registry" },
+    }
+    for i in 0..m.models.len() {
+        m.models[i].source = .BuiltIn
+        m.models[i].compat = .Verified
+    }
+    m
+}
+
+priv fn repo_part(part: str) -> bool {
+    if part.is_empty() || part.starts_with(".") || part.starts_with("-") { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_repo(text: str) -> bool {
+    let parts = text.split("/")
+    parts.len() == 2 && repo_part(parts[0]) && repo_part(parts[1])
+}
+
+/// `hf:owner/name` or `owner/name` is a Hub repo; anything without a slash is a
+/// registry id.
+pub fn parse_model_ref(text: str) -> ModelRef fails { ModelError } {
+    let prefixed = text.starts_with("hf:")
+    let rest: str = if prefixed { text[3..].clone() } else { text.clone() }
+    if prefixed || rest.contains("/") {
+        if !is_repo(rest) { fail ModelError.BadRef { text: text.clone() } }
+        return ModelRef.Hub { repo: rest }
+    }
+    if rest.is_empty() { fail ModelError.BadRef { text: text.clone() } }
+    ModelRef.Builtin { id: rest }
+}
+
+/// The repo of `hf:owner/name` or `owner/name`.
+pub fn parse_repo(text: str) -> str fails { ModelError } {
+    match move parse_model_ref(text)? {
+        .Hub { repo } => repo,
+        .Builtin { .. } => fail ModelError.BadRef { text: text.clone() },
+    }
+}
+
+/// The entry for `id`. The `fake` loader is refused unless `allow_fake`.
+pub fn find(m: Manifest, id: str, allow_fake: bool) -> Model fails { ModelError } {
+    for model in m.models {
+        if model.id == id {
+            if model.loader == "fake" && !allow_fake { fail ModelError.FakeNotAllowed }
+            return model.clone()
+        }
+    }
+    fail ModelError.Unknown { id: id.clone() }
+}
+
+/// The model `text` names, in the merged registry `m`. A Hub repo nobody added gets a
+/// stand-in: the worker reads its tags and refuses it if nobg cannot load it, so it is
+/// not known here whether it takes a prompt, and one is passed through.
+pub fn resolve(m: Manifest, text: str, allow_fake: bool) -> Model fails { ModelError } {
+    match move parse_model_ref(text)? {
+        .Builtin { id } => find(m, id, allow_fake)?,
+        .Hub { repo } => {
+            let id = "hf:$repo"
+            for model in m.models {
+                if model.id == id { return model.clone() }
+            }
+            Model { id, name: repo.clone(), hf_repo: repo, source: .Hub, prompts: true }
+        },
+    }
+}
+
+/// The models a user is offered: the test model and hidden ones only when `allow_fake`.
+/// The one rule every front end lists by.
+pub fn Manifest.visible(m: Manifest, allow_fake: bool) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for model in m.models {
+        if (model.hidden || model.loader == "fake") && !allow_fake { continue }
+        out.push(model.clone())
+    }
+    out
+}
+
+/// The search rows to show: without `all`, the ones nobg cannot load are left out.
+pub fn listed(results: Vec<HubResult>, all: bool) -> Vec<HubResult> {
+    let out: Vec<HubResult> = []
+    for r in results {
+        if all || r.compat != Compat.Incompatible { out.push(r.clone()) }
+    }
+    out
+}
+
+/// The registry entry that adding `found` would save, or why it cannot be added. An
+/// `unknown` repo is saved only with `force`, an `incompatible` one never.
+pub fn addable(builtin: Manifest, found: HubResult, force: bool) -> Model fails { ModelError } {
+    let repo = parse_repo(found.repo)?
+    for model in builtin.models {
+        if std.text.ascii_lower_str(model.hf_repo) == std.text.ascii_lower_str(repo) {
+            fail ModelError.AlreadyBuiltIn { repo, id: model.id.clone() }
+        }
+    }
+    let reason: str = (found.reason ?? "no reason given").clone()
+    if found.compat == Compat.Incompatible { fail ModelError.Incompatible { repo, reason } }
+    if found.compat == Compat.Unknown && !force { fail ModelError.Unverified { repo, reason } }
+    Model {
+        id: "hf:$repo",
+        name: repo.clone(),
+        hf_repo: repo,
+        loader: (found.loader ?? "").clone(),
+        gated: found.gated,
+        prompts: found.prompts,
+        license: (found.license ?? "").clone(),
+        description: (found.description ?? "").clone(),
+        source: .User,
+        compat: found.compat,
+    }
+}
+
+/// Built-ins first, then the user's models. `load_user` only returns `hf:` ids, which
+/// no built-in has.
+pub fn merge(builtin: Manifest, user: Vec<Model>) -> Manifest {
+    let models: Vec<Model> = []
+    for m in builtin.models { models.push(m.clone()) }
+    for m in user { models.push(m.clone()) }
+    Manifest { version: builtin.version, default_id: builtin.default_id.clone(), models }
+}
+
+@derive(std.Json)
+priv struct UserFile {
+    version: u64,
+    models: Vec<Model>,
+}
+
+pub fn user_path(data_dir: str) -> str {
+    core.join(data_dir, "models.user.json")
+}
+
+priv fn parse_user(json: str, path: str) -> Vec<Model> fails { ModelError } {
+    let file: UserFile = try {
+        std.json.decode<UserFile>(json)?
+    } catch {
+        std.json.Bad { .. } => fail ModelError.BadUserFile { path: path.clone(), reason: "not a valid registry" },
+    }
+    if file.version != 1 { fail ModelError.BadUserFile { path: path.clone(), reason: "unknown version ${file.version}" } }
+    let seen: Set<str> = Set.new()
+    for i in 0..file.models.len() {
+        let repo = file.models[i].hf_repo.clone()
+        let id = file.models[i].id.clone()
+        if !is_repo(repo) || id != "hf:$repo" {
+            fail ModelError.BadUserFile { path: path.clone(), reason: "entry '$id' needs hf_repo owner/name and id hf:owner/name" }
+        }
+        if !seen.insert(id.clone()) { fail ModelError.BadUserFile { path: path.clone(), reason: "'$id' is listed twice" } }
+        file.models[i].source = .User
+    }
+    file.models.clone()
+}
+
+/// The user's models. No file means none; a file that cannot be used is an error.
+pub fn load_user(data_dir: str) -> Vec<Model> needs { std.sys.Fs } fails { ModelError } {
+    let path = user_path(data_dir)
+    let text = try {
+        if !std.sys.Fs.exists(path)? { return [] }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind } => fail ModelError.BadUserFile { path, reason: "$kind" },
+        std.Malformed { .. } => fail ModelError.BadUserFile { path, reason: "not UTF-8" },
+    }
+    parse_user(text, path)?
+}
+
+/// Replaces the user registry, through a temporary file and a rename.
+pub fn save_user(data_dir: str, models: Vec<Model>) needs { std.sys.Fs } fails { ModelError } {
+    let path = user_path(data_dir)
+    let copy: Vec<Model> = []
+    for m in models { copy.push(m.clone()) }
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+        let text = std.json.format_pretty(std.json.encode(UserFile { version: 1, models: copy }))?
+        let bytes = std.bytes.of_str("$text\n")
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind } => fail ModelError.WriteFailed { path, reason: "$kind" },
+        std.json.Bad { .. } => fail ModelError.WriteFailed { path, reason: "unencodable registry" },
+    }
+}
+
+/// `models` with `model` in place of the entry with its id, or appended. True when the
+/// id was new.
+pub fn upsert(mut models: Vec<Model>, move model: Model) -> bool {
+    for i in 0..models.len() {
+        if models[i].id == model.id {
+            models[i] = model
+            return false
+        }
+    }
+    models.push(move model)
+    true
+}
+
+/// Saves `model` to the user registry. Adding it again changes nothing but its details.
+/// True when it was not there before.
+pub fn add_user(data_dir: str, model: Model) -> bool needs { std.sys.Fs } fails { ModelError } {
+    let models = load_user(data_dir)?
+    let added = upsert(mut models, model.clone())
+    save_user(data_dir, models)?
+    added
+}
+
+/// Removes a user model named by id or repo, and returns its id. Built-ins are refused.
+pub fn remove_user(builtin: Manifest, data_dir: str, text: str) -> str needs { std.sys.Fs } fails { ModelError } {
+    let id: str = match move parse_model_ref(text)? {
+        .Builtin { id } => id,
+        .Hub { repo } => "hf:$repo",
+    }
+    for m in builtin.models {
+        if m.id == id { fail ModelError.BuiltInModel { id } }
+    }
+    let kept: Vec<Model> = []
+    let found = false
+    for m in load_user(data_dir)? {
+        if m.id == id { found = true } else { kept.push(m.clone()) }
+    }
+    if !found { fail ModelError.NotAdded { id } }
+    save_user(data_dir, kept)?
+    id
+}
+
+/// The built-in registry of `resource_dir` with the user's models of `data_dir`.
+pub fn load_builtin(resource_dir: str) -> Manifest needs { std.sys.Fs } fails { ModelError } {
+    let path = core.join(resource_dir, "models.json")
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind } => fail ModelError.Unreadable { reason: "$path: $kind" },
+        std.Malformed { .. } => fail ModelError.Unreadable { reason: "$path is not UTF-8" },
+    }
+    parse(text)?
+}
+
+/// Every model this user can pick.
+pub fn load_manifest(resource_dir: str, data_dir: str) -> Manifest needs { std.sys.Fs } fails { ModelError } {
+    let builtin = load_builtin(resource_dir)?
+    merge(builtin, load_user(data_dir)?)
+}

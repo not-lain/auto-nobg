@@ -1,0 +1,101 @@
+/// Headless frames of the whole window: no OS window, fixed text metrics. They read what
+/// a screen reader would.
+namespace gui.view_tests
+
+/// Every control and line of text: `button:Start`, `disabled:Start`, `text:Ready`.
+priv fn screen(s: gui.AppState) -> Vec<str> {
+    let w = ui.Scene.open<gui.Msg>(1024, 980.0, 680.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, gui.draw)
+    let out: Vec<str> = []
+    for node in w.a11y.update.nodes {
+        let bytes = w.a11y.curr.name_bytes()
+        let at = node.label_at.to_u64()
+        let label = std.text.from_utf8_slice(bytes[at..at + node.label_len.to_u64()]) catch { std.Malformed { .. } => "?" }
+        if label.is_empty() { continue }
+        // Flag 8 is "disabled".
+        let kind = if node.flags == 8 { "disabled" } else if node.role is .Button { "button" } else { "text" }
+        out.push("$kind:$label")
+    }
+    out
+}
+
+priv fn window(move inputs: Vec<str>) -> gui.AppState {
+    let (s, _) = gui.init(gui.Options { inputs }, [], "/out", false)
+    s
+}
+
+priv fn event(mut s: gui.AppState, move e: gui.Event) { let _ = gui.update(mut s, .Worker { event: move e }) }
+
+test "the empty window invites files and cannot start" {
+    let seen = screen(window([]))
+    assert seen.contains("text:Nothing queued yet") && seen.contains("button:Add files...")
+    assert seen.contains("disabled:Start") && !seen.contains("button:Start")
+}
+
+test "a queued file shows its row and turns Start on" {
+    let seen = screen(window(["/clips/a.mp4"]))
+    assert seen.contains("text:a.mp4") && seen.contains("text:Queued") && seen.contains("button:x")
+    assert seen.contains("button:Start")
+}
+
+test "a row says how its job went, with the worker's own message" {
+    let s = window(["/a.mp4", "/b.mp4", "/c.mp4"])
+    let gated = "MODEL_GATED: owner/name is gated. Accept the license at https://huggingface.co/owner/name and set HF_TOKEN."
+    let _ = gui.update(mut s, .Start)
+    event(mut s, .Running { id: 1 })
+    event(mut s, .Progress { id: 1, phase: .Infer, done: 6, total: 24, fps: 6.0 })
+    event(mut s, .Ended { id: 2, report: .{ input: "/b.mp4", status: .Skipped } })
+    event(mut s, .Ended { id: 3, report: .{ input: "/c.mp4", status: .Failed, error: .Some(gated.clone()) } })
+    let seen = screen(s)
+    assert seen.contains("text:25%") && seen.contains("text:Skipped") && seen.contains("text:Failed")
+    assert seen.contains("text:$gated")
+    assert seen.contains("button:Cancel") && !seen.contains("button:Skip if outputs exist")
+}
+
+test "an unreadable file says so on its row" {
+    let s = window(["/a.mp4"])
+    event(mut s, .ProbeFailed { id: 1, reason: "no video stream" })
+    let seen = screen(s)
+    assert seen.contains("text:not readable") && seen.contains("text:no video stream")
+}
+
+test "a run that would overwrite names the rows and asks before starting" {
+    let s = window(["/a.mp4"])
+    let _ = gui.update(mut s, .Start)
+    event(mut s, .RunEnded { end: .WouldReplace { ids: [1] } })
+    let seen = screen(s)
+    assert seen.contains("text:Will replace") && seen.contains("button:Replace and start")
+    assert !seen.contains("button:Start")
+    let _ = gui.update(mut s, .ToggleSkipExisting)
+    let after = screen(s)
+    assert after.contains("button:Start") && !after.contains("text:Will replace")
+}
+
+test "the prompt field appears only for a model that takes one" {
+    let s = window([])
+    let field = "text:What to cut out, e.g. the dancer"
+    assert !screen(s).contains(field)
+    let _ = gui.update(mut s, .SetModel { index: 1 })
+    assert screen(s).contains(field)
+}
+
+test "long paths keep their head and tail" {
+    assert gui.ellipsize("short", 20) == "short"
+    assert gui.ellipsize("abcdefghijklmnopqrstuvwxyz", 12) == "abcd...vwxyz"
+    assert gui.clock_text(64) == "1:04"
+}
+
+test "the hub panel lists results with an add button, and the confirm step replaces them" {
+    let s = window([])
+    let _ = gui.update(mut s, .OpenHub)
+    assert screen(s).contains("text:Searching. The first search starts the worker.")
+    let results: Vec<core.models.HubResult> = [.{ repo: "o/a", model_id: "hf:o/a", compat: .Likely, loader: .Some("auto") }]
+    event(mut s, .SearchDone { seq: 1, results })
+    let listed = screen(s)
+    assert listed.contains("text:o/a") && listed.contains("button:Add")
+    let _ = gui.update(mut s, .AskAdd { repo: "o/a" })
+    let confirming = screen(s)
+    assert confirming.contains("button:Back to results") && !confirming.contains("button:Add")
+    assert confirming.contains("disabled:Add model")
+}

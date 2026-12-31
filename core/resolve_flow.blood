@@ -1,0 +1,308 @@
+/// Resolve mode: cut out the selected timeline clips and put the results above them.
+namespace core.resolve_flow
+
+/// A timeline video item from `GetTimelineInfo`.
+@derive(std.Json)
+pub struct Item {
+    item_id: str,
+    name: str = "",
+    track: u64 = 0,
+    selected: bool = false,
+}
+
+/// A video track from `GetTimelineInfo`.
+@derive(std.Json)
+pub struct Track {
+    index: u64,
+    name: str = "",
+}
+
+/// The parts of `GetTimelineInfo` the flow uses.
+@derive(std.Json)
+pub struct TimelineInfo {
+    timeline: str = "",
+    items: Vec<Item> = [],
+    tracks: Vec<Track> = [],
+}
+
+/// `ImportResults` names the tracks it adds with this prefix.
+const OWN_TRACK_PREFIX: str = "auto-nobg"
+
+/// Where a clip's pixels come from.
+@derive(std.Json)
+pub struct ClipSource {
+    item_id: str,
+    name: str = "",
+    file_path: str = "",
+    source_start: u64 = 0,
+    source_end: u64 = 0,
+    needs_render: bool = false,
+    reason: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ClipSources {
+    clips: Vec<ClipSource>,
+}
+
+/// One clip Resolve rendered for us.
+@derive(std.Json)
+pub struct Render {
+    item_id: str,
+    path: Option<str>,
+    ok: bool = false,
+    error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct RenderProgress {
+    done: bool = false,
+    progress: Option<f64>,
+    renders: Vec<Render> = [],
+}
+
+/// One file to import into the timeline.
+@derive(std.Json)
+pub struct ImportEntry {
+    item_id: str,
+    kind: core.ffmpeg.OutputKind,
+    path: str,
+    @std.Json(omit_empty)
+    start_index: Option<u64>,
+    @std.Json(omit_empty)
+    end_index: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct ImportRequest {
+    results: Vec<ImportEntry>,
+    bin: str = "auto-nobg",
+    placement: str = "track_above",
+}
+
+/// What Resolve did with one imported file.
+@derive(std.Json)
+pub struct Placed {
+    item_id: str,
+    kind: core.ffmpeg.OutputKind,
+    track: Option<u64>,
+    ok: bool = false,
+    error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ImportReply {
+    placed: Vec<Placed> = [],
+}
+
+@derive(std.Json)
+priv struct ItemIds {
+    item_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct RenderRequest {
+    item_ids: Vec<str>,
+    dir: str,
+}
+
+/// Why the whole flow stopped.
+pub struct FlowError {
+    message: str,
+}
+
+pub fn FlowError.message(e: FlowError) -> str {
+    e.message.clone()
+}
+
+/// The result of a run: what was placed, and the clips that could not be done.
+pub struct Summary {
+    placed: Vec<Placed>,
+    failed: Vec<str>,
+}
+
+/// The ids of the selected items.
+pub fn selected_ids(info: TimelineInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in info.items {
+        if item.selected { out.push(item.item_id.clone()) }
+    }
+    out
+}
+
+/// Whether an item is named like one of our results: `x_nobg.mov`, `x_matte.mov`, or a
+/// PNG sequence such as `x_nobg_[000000-000023].png`.
+priv fn is_own_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let bare = core.ffmpeg.stem_of(lower)
+    let sequence = bare.ends_with("]") || bare.ends_with("%06d")
+    for kind in core.ffmpeg.all_kinds() {
+        let spec = kind.spec()
+        if sequence && bare.contains("${spec.tag}_") { return true }
+        if lower.ends_with(spec.tag) || bare.ends_with(spec.tag) { return true }
+    }
+    false
+}
+
+/// The items that are sources: not our results, by track name or by their own.
+pub fn source_items(info: TimelineInfo) -> Vec<Item> {
+    let own: Vec<u64> = []
+    for t in info.tracks {
+        if t.name.starts_with(OWN_TRACK_PREFIX) { own.push(t.index) }
+    }
+    let out: Vec<Item> = []
+    for item in info.items {
+        if !own.contains(item.track) && !is_own_name(item.name) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// The clips Resolve has to render, because no file holds their pixels as they play.
+pub fn needing_render(clips: Vec<ClipSource>) -> Vec<str> {
+    let out: Vec<str> = []
+    for clip in clips {
+        if clip.needs_render { out.push(clip.item_id.clone()) }
+    }
+    out
+}
+
+/// The file and source range to process for `clip`, or why there is none. A render
+/// covers exactly the record range, so it is processed whole.
+pub fn source_for(clip: ClipSource, renders: Vec<Render>) -> Result<(str, Option<core.frames.SourceRange>), str> {
+    if clip.needs_render {
+        for r in renders {
+            if r.item_id != clip.item_id { continue }
+            if r.ok && r.path is .Some(path) { return .Ok((path.clone(), .None)) }
+            let why = if r.error is .Some(e) { e.clone() } else { "Resolve could not render it" }
+            return .Err(why)
+        }
+        return .Err("Resolve did not render it")
+    }
+    if clip.file_path.is_empty() { return .Err("it has no media file") }
+    if clip.source_end <= clip.source_start { return .Err("its source range is empty") }
+    .Ok((clip.file_path.clone(), .Some(.{ start: clip.source_start, end: clip.source_end })))
+}
+
+/// The import list for one finished job. PNG sequences are numbered from 0.
+pub fn import_entries(item_id: str, done: core.pipeline.Finished) -> Vec<ImportEntry> {
+    let out: Vec<ImportEntry> = []
+    for w in done.outputs {
+        let sequence = w.kind == core.ffmpeg.OutputKind.PngSeq && !done.is_image && done.frames > 0
+        out.push(ImportEntry {
+            item_id: item_id.clone(),
+            kind: w.kind,
+            path: w.path.clone(),
+            start_index: if sequence { .Some(0) } else { .None },
+            end_index: if sequence { .Some(done.frames - 1) } else { .None },
+        })
+    }
+    out
+}
+
+priv fn ask<T: std.Json>(mut bridge: core.bridge.Bridge, func: str, params: str, seconds: u64) -> T needs { std.sys.Fs, std.sys.Clock } fails { FlowError } {
+    let json = try {
+        core.bridge.call(mut bridge, func, params, std.time.millis(seconds.to_i64() * 1000))?
+    } catch {
+        e => fail FlowError { message: e.message() },
+    }
+    try { std.json.decode<T>(json)? } catch {
+        std.json.Bad { .. } => fail FlowError { message: "Resolve sent an unreadable $func reply" },
+    }
+}
+
+/// Renders `ids` into `dir`, polling until Resolve reports the queue done. A true
+/// answer from `cancelled`, asked between polls with the renders so far, stops Resolve
+/// and returns none.
+pub fn render(mut bridge: core.bridge.Bridge, ids: Vec<str>, dir: str, cancelled: u64 -> bool) -> Vec<Render> needs { std.sys.Fs, std.sys.Clock } fails { FlowError } {
+    if ids.is_empty() { return [] }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, path } => fail FlowError { message: "cannot create $path: $kind" },
+    }
+    let request = std.json.encode(RenderRequest { item_ids: ids.clone(), dir: dir.clone() })
+    // The reply only confirms the jobs started; its fields are read from the progress.
+    let _ = ask<RenderProgress>(mut bridge, "RenderClips", request, 1800)?
+    loop {
+        let progress = ask<RenderProgress>(mut bridge, "GetRenderProgress", "{}", 180)?
+        if progress.done { return progress.renders.clone() }
+        if cancelled(progress.renders.len()) {
+            let _ = ask<RenderProgress>(mut bridge, "CancelRender", "{}", 30)?
+            return []
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+/// Which timeline clips to process.
+pub enum Target {
+    /// The clip under the playhead.
+    Playhead,
+    Items { ids: Vec<str> },
+    /// Every source item on the timeline.
+    All,
+}
+
+/// The timeline and the clips `target` names on it.
+pub struct Targets {
+    timeline: str,
+    ids: Vec<str>,
+}
+
+/// The open timeline: its name, items and tracks.
+pub fn timeline_info(mut bridge: core.bridge.Bridge) -> TimelineInfo needs { std.sys.Fs, std.sys.Clock } fails { FlowError } {
+    ask<TimelineInfo>(mut bridge, "GetTimelineInfo", "{}", 180)?
+}
+
+/// Looks `target` up on the open timeline. The playhead and `All` only ever give source
+/// items, so auto-nobg's own results are never processed again.
+pub fn find_targets(mut bridge: core.bridge.Bridge, target: Target) -> Targets needs { std.sys.Fs, std.sys.Clock } fails { FlowError } {
+    if target is .Items { ids } {
+        if ids.is_empty() { fail FlowError { message: "item_ids is empty: omit it to process the clip under the playhead" } }
+    }
+    let info = timeline_info(mut bridge)?
+    let ids: Vec<str> = []
+    match target {
+        .Items { ids: chosen } => ids = chosen.clone(),
+        .Playhead => {
+            for item in source_items(info) {
+                if item.selected { ids.push(item.item_id.clone()) }
+            }
+            if ids.is_empty() { fail FlowError { message: "no source clip is selected: put the playhead over one (auto-nobg's own results are left out)" } }
+        },
+        .All => {
+            for item in source_items(info) { ids.push(item.item_id.clone()) }
+            if ids.is_empty() { fail FlowError { message: "the timeline has no video clips to process (auto-nobg's own results are left out)" } }
+        },
+    }
+    Targets { timeline: info.timeline.clone(), ids }
+}
+
+/// Clips as a batch: each with its file, range and output name, or why it cannot run.
+/// `clips` and the plan's items are in the same order.
+pub fn plan_clips(clips: Vec<ClipSource>, renders: Vec<Render>, move opts: core.job.JobOptions) -> core.batch.Plan {
+    let names: Vec<str> = []
+    for clip in clips { names.push(if clip.name.is_empty() { clip.item_id.clone() } else { clip.name.clone() }) }
+    let bases: Vec<str> = []
+    for name in names { bases.push(core.ffmpeg.stem_of(core.ffmpeg.safe_file_name(name))) }
+    let stems = core.ffmpeg.unique_stems(bases)
+    let items: Vec<core.batch.Item> = []
+    for i in 0..clips.len() {
+        match source_for(clips[i], renders) {
+            .Err(why) => items.push(.{ input: names[i].clone(), stem: "", action: .Reject { reason: why.clone() } }),
+            .Ok(source) => items.push(.{ input: source.0.clone(), stem: stems[i].clone(), action: .Run, range: source.1 }),
+        }
+    }
+    core.batch.Plan { opts, items }
+}
+
+/// What the clips `ids` name are made of.
+pub fn clip_sources(mut bridge: core.bridge.Bridge, ids: Vec<str>) -> Vec<ClipSource> needs { std.sys.Fs, std.sys.Clock } fails { FlowError } {
+    let reply = ask<ClipSources>(mut bridge, "GetClipSources", std.json.encode(ItemIds { item_ids: ids.clone() }), 180)?
+    reply.clips.clone()
+}
+
+/// Puts the results on the timeline.
+pub fn import_all(mut bridge: core.bridge.Bridge, move entries: Vec<ImportEntry>) -> Vec<Placed> needs { std.sys.Fs, std.sys.Clock } fails { FlowError } {
+    if entries.is_empty() { return [] }
+    let reply = ask<ImportReply>(mut bridge, "ImportResults", std.json.encode(ImportRequest { results: entries }), 180)?
+    reply.placed.clone()
+}

@@ -1,0 +1,23 @@
+/// The blood palette. Token names follow `site/theme.md`; this file is the one source in the app.
+namespace gui.theme
+
+/// `--void`: the window background.
+pub const VOID: u32 = 0x0b0507
+/// `--clot`: raised surfaces.
+pub const CLOT: u32 = 0x140a0c
+/// `--scab`: hairline borders and empty tracks.
+pub const SCAB: u32 = 0x2a1215
+/// `--blood`: fills only, never text on a dark background.
+pub const BLOOD: u32 = 0x8a0303
+/// `--artery`: primary buttons and the current choice.
+pub const ARTERY: u32 = 0xc1121f
+/// `--flare`: focus, hover and errors.
+pub const FLARE: u32 = 0xff3b3b
+/// `--bone`: body text.
+pub const BONE: u32 = 0xf2e9e4
+/// `--ash`: muted text.
+pub const ASH: u32 = 0x9a8c8f
+
+pub fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn tint(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }

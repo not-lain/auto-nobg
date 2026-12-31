@@ -1,0 +1,174 @@
+namespace app.cli
+
+priv fn parsed(argv: Vec<str>) -> RunArgs fails { cli.Usage } {
+    match move cli.parse<Command>(argv)? {
+        .Run(args) => args,
+        _ => RunArgs { inputs: ["other command"], out: .None, model: .None, prompt: .None, format: "", device: "", batch: 0, no_half: false, refine: false, smooth: 0.0, recursive: false, skip_existing: false, fail_fast: false, report: .None },
+    }
+}
+
+priv fn registry() -> core.models.Manifest fails { core.models.ModelError } {
+    core.models.parse(r#"{"version":1,"default":"feynobg","models":[{"id":"feynobg","name":"FeyNobg","loader":"auto"},{"id":"sam3","name":"SAM3","loader":"sam3","prompts":true}]}"#)?
+}
+
+priv fn options(args: RunArgs, manifest: core.models.Manifest) -> core.job.JobOptions fails { core.job.OptionError } {
+    core.job.Options.validate(run_options(args), manifest, false)?
+}
+
+priv fn rejected(argv: Vec<str>) -> str fails { core.models.ModelError } {
+    let manifest = registry()?
+    try {
+        let _ = options(parsed(argv)?, manifest)?
+        "accepted"
+    } catch {
+        core.job.OptionError.BadDevice { .. } => "device",
+        core.job.OptionError.ZeroBatch => "batch",
+        core.job.OptionError.BadSmooth => "smooth",
+        core.job.OptionError.Kind { .. } => "format",
+        core.job.OptionError.PromptUnsupported { .. } => "prompt",
+        core.job.OptionError.NoFormats => "formats",
+        core.job.OptionError.NoOutDir => "out",
+        core.job.OptionError.Model { .. } => "model",
+        cli.Usage { code } => "unparsable (exit $code)",
+    }
+}
+
+test "run defaults" {
+    let o = options(parsed(["run", "a.mp4", "-o", "out"])?, registry()?)?
+    assert o.model_id == "feynobg" && o.device == .Auto && o.batch_size == 1
+    assert o.half && !o.refine_foreground && o.temporal_smooth == 0.0 && o.prompt.is_none()
+    assert o.formats == [core.ffmpeg.OutputKind.ProRes4444]
+}
+
+test "run with every option" {
+    let args = parsed(["run", "a.mp4", "b.png", "-o", "d", "--model", "sam3", "--prompt", "the dog", "--format", "mov,png,matte", "--device", "cpu", "--batch", "4", "--no-half", "--refine", "--smooth", "0.5"])?
+    assert args.inputs == ["a.mp4", "b.png"]
+    assert args.out == .Some("d")
+    let o = options(args, registry()?)?
+    assert o.model_id == "sam3" && o.prompt == .Some("the dog") && o.device == .Cpu && o.batch_size == 4
+    assert !o.half && o.refine_foreground && o.temporal_smooth == 0.5
+    assert o.formats.len() == 3
+}
+
+test "bad values are refused before anything runs" {
+    assert rejected(["run", "a", "--format", "gif"])? == "format"
+    assert rejected(["run", "a", "--device", "tpu"])? == "device"
+    assert rejected(["run", "a", "--batch", "0"])? == "batch"
+    assert rejected(["run", "a", "--smooth", "1"])? == "smooth"
+    assert rejected(["run", "a", "--prompt", "the dog"])? == "prompt"
+    assert rejected(["run", "a", "--nope"])? == "unparsable (exit 2)"
+}
+
+test "the other commands parse" {
+    assert cli.parse<Command>(["doctor"])? is .Doctor
+    assert cli.parse<Command>(["install-resolve-script"])? is .InstallResolveScript(_)
+    assert cli.parse<Command>(["install-resolve-script", "--no-watcher"])? is .InstallResolveScript(_)
+    assert cli.parse<Command>(["install-watcher", "--dry-run"])? is .InstallWatcher(_)
+    assert cli.parse<Command>(["uninstall-watcher"])? is .UninstallWatcher(_)
+    assert cli.parse<Command>(["mcp"])? is .Mcp
+    let open: Vec<str> = ["open", "a.mp4", "d"]
+    assert cli.parse<Command>(open)? is .Open { .. }
+    let bare: Vec<str> = ["open"]
+    assert cli.parse<Command>(bare)? is .Open { .. }
+    assert cli.parse<Command>(["models", "list"])? is .Models(.List)
+    assert cli.parse<Command>(["resolve"])? is .Resolve(_)
+}
+
+test "batch and hub flags parse" {
+    let args = parsed(["run", "d", "*.mp4", "-o", "out", "--recursive", "--skip-existing", "--fail-fast", "--report", "r.json", "--model", "hf:o/n"])?
+    assert args.recursive && args.skip_existing && args.fail_fast && args.report == .Some("r.json")
+    assert options(args, registry()?)?.model_id == "hf:o/n"
+    let plain = parsed(["run", "a.mp4", "-o", "out"])?
+    assert !plain.recursive && !plain.skip_existing && !plain.fail_fast && plain.report.is_none()
+    let commands: Vec<Vec<str>> = [["models", "search"], ["models", "search", "birefnet", "--limit", "3", "--all", "--json"], ["models", "add", "o/n", "--pull", "--force"], ["models", "remove", "hf:o/n"], ["models", "info", "feynobg"]]
+    for argv in commands {
+        assert cli.parse<Command>(argv.clone())? is .Models(_)
+    }
+}
+
+test "the search table lines its columns up" {
+    let results: Vec<core.models.HubResult> = [
+        core.models.HubResult { repo: "a/long-name", model_id: "hf:a/long-name", downloads: 1200000, likes: 4, compat: .Verified },
+        core.models.HubResult { repo: "b/x", model_id: "hf:b/x", gated: true, prompts: true, compat: .Unknown, reason: .Some("no config.json") },
+    ]
+    assert search_table(results) == "REPO         COMPAT    DOWNLOADS  LIKES  GATED  PROMPTS  REASON\na/long-name  verified  1200000    4      no     no\nb/x          unknown   0          0      yes    yes      no config.json"
+    assert size_text(.Some(885000000)) == "885.0 MB" && size_text(.None) == "unknown size"
+}
+
+test "batch lines carry the position and name, and stdout lists only what ran" {
+    let tick = core.batch.Tick { index: 1, count: 3, input: "/v/b.mp4", event: .Finished { report: .{ input: "/v/b.mp4", status: .Skipped } } }
+    assert batch_line(tick) == .Some("[2/3] b.mp4 skipped, outputs exist")
+    let p = core.rpc.Progress { job_id: "j2", phase: .Infer, done: 3, total: .Some(24), fps: .None }
+    let step = core.batch.Tick { index: 1, count: 3, input: "/v/b.mp4", event: .Status { status: .Progress { progress: p } } }
+    assert batch_line(step) == .Some("[2/3] b.mp4 infer 3/24")
+    let report = core.batch.summarize("m", [core.batch.ItemReport { input: "a", status: .Done }, core.batch.ItemReport { input: "b", status: .Skipped }])
+    assert run_summary(report) == r#"{"results":[{"input":"a","outputs":[],"frames":0,"elapsed_s":0.0,"fps":0.0}],"skipped":1,"failed":0}"#
+}
+
+priv fn targeted(argv: Vec<str>) -> str {
+    try {
+        match move cli.parse<Command>(argv)? {
+            .Resolve(args) => try {
+                match move target(args)? {
+                    .Playhead => "playhead",
+                    .Items { ids } => std.text.join(ids, "+"),
+                    .All => "all",
+                }
+            } catch { f => f.message() },
+            _ => "other command",
+        }
+    } catch { u => "unparsable (exit ${u.code})" }
+}
+
+test "resolve picks its clips from the timeline, never from files" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["resolve"], "playhead"),
+        (["resolve", "--model", "fake", "--format", "mov,matte", "-o", "out"], "playhead"),
+        (["resolve", "--items", "a, b"], "a+b"),
+        (["resolve", "--all"], "all"),
+        (["resolve", "--all", "--items", "a"], "give --items or --all, not both"),
+        (["resolve", "clip.mp4"], "unparsable (exit 2)"),
+        (["resolve", "--recursive"], "unparsable (exit 2)"),
+    ]
+    for case in cases { assert targeted(case.0.clone()) == case.1 }
+    assert targeted(["resolve", "--items", "a,,b"]).starts_with("--items takes")
+}
+
+test "progress and state lines" {
+    let p = core.rpc.Progress { job_id: "j1", phase: .Infer, done: 3, total: .Some(240), fps: .Some(8.14) }
+    assert status_line(.Progress { progress: p }) == "j1 infer 3/240 8.1 fps"
+    let q = core.rpc.Progress { job_id: "j1", phase: .LoadModel, done: 0, total: .None, fps: .None }
+    assert status_line(.Progress { progress: q }) == "j1 load_model 0"
+    assert status_line(.State { job_id: "j2", state: .Failed }) == "j2 failed"
+}
+
+test "errors are json" {
+    assert error_line("a \"b\"", "") == r#"{"error":"a \"b\""}"#
+    assert error_line("x", "in.mp4") == r#"{"error":"x","input":"in.mp4"}"#
+}
+
+test "models list names the default" {
+    let listing = core.session.ModelListing { default_id: "feynobg", models: [.{ model: core.models.Model { id: "feynobg", name: "F" }, status: .None }], status_error: .None }
+    assert model_list(listing).starts_with("{\"default\":\"feynobg\"")
+    assert model_list(listing).contains("\"source\":\"builtin\"")
+}
+
+priv fn refusal(argv: Vec<str>) -> Option<str> {
+    try {
+        let _ = cli.parse<Command>(argv)?
+        .None
+    } catch { u => refusal_line(u) }
+}
+
+test "a refused command line is one json line, help is not an error" {
+    let lines: Vec<Vec<str>> = [["run", "--nope"], ["run", "a", "--batch", "many"], ["frobnicate"]]
+    for argv in lines {
+        let .Some(line) = refusal(argv) else {
+            assert false
+            return
+        }
+        assert line.starts_with("{\"error\":\"") && !line.contains("\n")
+    }
+    assert refusal(["--help"]).is_none()
+    assert refusal(["--version"]).is_none()
+}

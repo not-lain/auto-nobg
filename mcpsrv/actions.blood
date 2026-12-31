@@ -1,0 +1,449 @@
+/// The MCP tools' arguments and structured results. The work is `core.session`; this
+/// module knows nothing of MCP.
+namespace mcpsrv.actions
+
+/// A failure the agent should read, sent back as an `isError` tool result.
+pub struct ToolError {
+    message: str,
+}
+
+/// One progress report from a long tool.
+pub struct Step {
+    progress: f64,
+    total: Option<f64>,
+    message: str,
+}
+
+/// What an agent can do about a gated model, after the worker's own message.
+const GATED_HINT: str = "Set HF_TOKEN in the environment of this MCP server (for Claude Code: `claude mcp add -e HF_TOKEN=...`) and restart it."
+
+// Arguments
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NoArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PullArgs {
+    model_id: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProbeArgs {
+    path: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RemoveArgs {
+    inputs: Vec<str>,
+    out_dir: str,
+    model_id: Option<str> = .None,
+    prompt: Option<str> = .None,
+    formats: Option<Vec<str>> = .None,
+    device: Option<str> = .None,
+    batch_size: Option<u64> = .None,
+    refine_foreground: Option<bool> = .None,
+    temporal_smooth: Option<f64> = .None,
+    recursive: Option<bool> = .None,
+    skip_existing: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SearchArgs {
+    query: Option<str> = .None,
+    limit: Option<u64> = .None,
+    include_unknown: Option<bool> = .None,
+}
+
+/// `inspect_model`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RepoArgs {
+    repo: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AddArgs {
+    repo: str,
+    force: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SelectionArgs {
+    item_ids: Option<Vec<str>> = .None,
+    formats: Option<Vec<str>> = .None,
+    model_id: Option<str> = .None,
+    prompt: Option<str> = .None,
+    out_dir: Option<str> = .None,
+}
+
+/// Parses a `tools/call` argument object, rejecting unknown keys.
+pub fn parse_args<T: std.Json>(raw: str) -> T fails { ToolError } {
+    try { std.json.decode<T>(raw)? } catch {
+        e => fail ToolError { message: "invalid arguments: ${e.format()}" },
+    }
+}
+
+// Errors
+
+priv fn explained(message: str, gated: bool) -> str {
+    if gated { "$message $GATED_HINT" } else { message.clone() }
+}
+
+pub fn tool_error(e: core.session.Error) -> ToolError {
+    ToolError { message: explained(e.message(), e.gated()) }
+}
+
+// Arguments to core
+
+/// `remove_background`'s choices, for the shared validator.
+pub fn remove_options(args: RemoveArgs) -> core.job.Options fails { ToolError } {
+    if args.inputs.is_empty() { fail ToolError { message: "inputs must list at least one file" } }
+    core.job.Options {
+        model_id: args.model_id.clone(),
+        prompt: args.prompt.clone(),
+        device: args.device.clone(),
+        batch_size: args.batch_size,
+        refine_foreground: args.refine_foreground ?? false,
+        temporal_smooth: args.temporal_smooth ?? 0.0,
+        formats: args.formats.clone(),
+        out_dir: .Some(args.out_dir.clone()),
+    }
+}
+
+/// Percent of the whole run: `index` inputs are finished and the current one has
+/// decoded `done` of `total` frames.
+pub fn overall_percent(index: u64, count: u64, stage: core.rpc.Stage, done: u64, total: Option<u64>) -> f64 {
+    let part: f64 = match stage {
+        .Finalize => 0.99,
+        .Infer => if total is .Some(t) && t > 0 { 0.99 * std.num.min(done, t).to_f64() / t.to_f64() } else { 0.0 },
+        .LoadModel | .Download => 0.0,
+    }
+    100.0 * (index.to_f64() + part) / std.num.max(count, 1).to_f64()
+}
+
+// Results
+
+@derive(std.Json)
+pub struct ModelRow {
+    id: str,
+    name: str,
+    source: core.models.ModelSource,
+    description: str,
+    license: str,
+    params: str,
+    gated: bool,
+    prompts: bool,
+    is_default: bool,
+    downloaded: Option<bool>,
+    size_bytes: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct ModelList {
+    models: Vec<ModelRow>,
+    status_error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct InputResult {
+    input: str,
+    outputs: Vec<core.batch.Output>,
+    frames: u64,
+    elapsed_s: f64,
+    fps: f64,
+}
+
+/// An input left alone because `skip_existing` found its outputs.
+@derive(std.Json)
+pub struct Skipped {
+    input: str,
+    outputs: Vec<core.batch.Output>,
+}
+
+@derive(std.Json)
+pub struct Failure {
+    input: str,
+    error: str,
+}
+
+@derive(std.Json)
+pub struct Removed {
+    model_id: str,
+    results: Vec<InputResult>,
+    skipped: Vec<Skipped>,
+    failed: Vec<Failure>,
+}
+
+@derive(std.Json)
+pub struct SearchResults {
+    query: str,
+    results: Vec<core.models.HubResult>,
+}
+
+@derive(std.Json)
+pub struct Added {
+    model_id: str,
+    repo: str,
+    added: bool,
+    compat: core.models.Compat,
+    gated: bool,
+    prompts: bool,
+    size_bytes: Option<u64>,
+    license: str,
+}
+
+@derive(std.Json)
+pub struct Probed {
+    path: str,
+    width: u64,
+    height: u64,
+    fps: f64,
+    fps_exact: str,
+    frames: u64,
+    duration_s: f64,
+    has_audio: bool,
+    is_image: bool,
+}
+
+@derive(std.Json)
+pub struct Track {
+    index: u64,
+    name: str = "",
+    enabled: bool = false,
+    locked: bool = false,
+}
+
+@derive(std.Json)
+pub struct TimelineItem {
+    item_id: str,
+    name: str = "",
+    track: u64 = 0,
+    start: i64 = 0,
+    end: i64 = 0,
+    selected: bool = false,
+}
+
+@derive(std.Json)
+pub struct Timeline {
+    project: str = "",
+    timeline: str = "",
+    timeline_id: str = "",
+    fps: str = "",
+    start_frame: i64 = 0,
+    end_frame: i64 = 0,
+    tracks: Vec<Track> = [],
+    items: Vec<TimelineItem> = [],
+}
+
+/// The registry as listed to agents.
+pub fn model_rows(listing: core.session.ModelListing) -> ModelList {
+    let rows: Vec<ModelRow> = []
+    for listed in listing.models {
+        let m = listed.model
+        let downloaded: Option<bool> = .None
+        let size_bytes: Option<u64> = .None
+        if listed.status is .Some(status) {
+            downloaded = .Some(status.downloaded)
+            size_bytes = status.size_bytes
+        }
+        rows.push(ModelRow {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            source: m.source,
+            description: m.description.clone(),
+            license: m.license.clone(),
+            params: m.params.clone(),
+            gated: m.gated,
+            prompts: m.prompts,
+            is_default: m.id == listing.default_id,
+            downloaded,
+            size_bytes,
+        })
+    }
+    ModelList { models: rows, status_error: listing.status_error.clone() }
+}
+
+pub fn probed(path: str, info: core.media.MediaInfo) -> Probed {
+    Probed {
+        path: path.clone(),
+        width: info.width,
+        height: info.height,
+        fps: info.fps.num.to_f64() / info.fps.den.to_f64(),
+        fps_exact: info.fps.text(),
+        frames: info.frames,
+        duration_s: info.duration_s,
+        has_audio: info.has_audio,
+        is_image: info.is_image,
+    }
+}
+
+priv fn copies(outputs: Vec<core.batch.Output>) -> Vec<core.batch.Output> {
+    let out: Vec<core.batch.Output> = []
+    for o in outputs { out.push(.{ kind: o.kind, path: o.path.clone() }) }
+    out
+}
+
+/// A batch report sorted by how each input ended.
+pub fn removed_result(report: core.batch.Report) -> Removed {
+    let results: Vec<InputResult> = []
+    let skipped: Vec<Skipped> = []
+    let failed: Vec<Failure> = []
+    for r in report.results {
+        match r.status {
+            .Done => results.push(.{ input: r.input.clone(), outputs: copies(r.outputs), frames: r.frames, elapsed_s: r.elapsed_s, fps: r.fps }),
+            .Skipped => skipped.push(.{ input: r.input.clone(), outputs: copies(r.outputs) }),
+            .Failed => failed.push(.{ input: r.input.clone(), error: explained(r.error ?? "", r.error_kind == .Some(.ModelGated)) }),
+            .Cancelled | .NotRun => failed.push(.{ input: r.input.clone(), error: r.status.name() }),
+        }
+    }
+    Removed { model_id: report.model_id.clone(), results, skipped, failed }
+}
+
+// The tools
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind } => fail ToolError { message: "cannot read $path: $kind" },
+        std.Malformed { .. } => fail ToolError { message: "$path is not UTF-8" },
+    }
+}
+
+priv fn open() -> core.session.Session needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    try { core.session.Session.open()? } catch { e => fail tool_error(e) }
+}
+
+/// The text of a file shipped with the app, for `resources/read`.
+pub fn resource_text(relative: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let session = open()?
+    read_file(core.join(session.setup.resource_dir, relative))?
+}
+
+pub fn list_models() -> ModelList needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let session = open()?
+    try { model_rows(session.model_states()?) } catch { e => fail tool_error(e) }
+}
+
+/// Downloads a model. A true answer from `on_step` is ignored: downloads cannot stop.
+pub fn pull_model(args: PullArgs, on_step: Step -> bool) -> core.worker.Pulled needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let session = open()?
+    try {
+        session.pull(args.model_id, { event =>
+            if event is .Progress { progress } {
+                let total: Option<f64> = if progress.total is .Some(t) { .Some(t.to_f64()) } else { .None }
+                let _ = on_step(.{ progress: progress.done.to_f64(), total, message: "downloading ${args.model_id} (bytes)" })
+            }
+            false
+        })?
+    } catch { e => fail tool_error(e) }
+}
+
+/// Cuts out every input. One input failing does not stop the others. A true answer
+/// from `on_step` cancels the running job and skips the rest.
+pub fn remove_background(args: RemoveArgs, on_step: Step -> bool) -> Removed needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let raw = remove_options(args)?
+    let session = open()?
+    let request = core.session.BatchRequest { inputs: args.inputs.clone(), recursive: args.recursive ?? false, skip_existing: args.skip_existing ?? false }
+    let cancelled = false
+    let report = try {
+        let opts = session.options(raw)?
+        session.batch(request, move opts, { event =>
+            match event {
+                .StartingWorker => if on_step(.{ progress: 0.0, total: .Some(100.0), message: "starting the worker" }) { cancelled = true },
+                .Rendering { .. } => {},
+                .Item { tick } => if tick.event is .Status { status } {
+                    if status is .Progress { progress } {
+                        let percent = overall_percent(tick.index, tick.count, progress.phase, progress.done, progress.total)
+                        let message = "input ${tick.index + 1}/${tick.count}: ${progress.phase.name()} ${progress.done} frames"
+                        if on_step(.{ progress: percent, total: .Some(100.0), message }) { cancelled = true }
+                    }
+                },
+            }
+            cancelled
+        })?
+    } catch { e => fail tool_error(e) }
+    removed_result(report)
+}
+
+pub fn search_models(args: SearchArgs) -> SearchResults needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let query = (args.query ?? "").clone()
+    let session = open()?
+    let results = try { session.search(query, args.limit ?? 20, args.include_unknown ?? false)? } catch { e => fail tool_error(e) }
+    SearchResults { query, results }
+}
+
+pub fn inspect_model(args: RepoArgs) -> core.models.HubResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let session = open()?
+    try { session.inspect(args.repo)? } catch { e => fail tool_error(e) }
+}
+
+/// Inspects a repo and saves it to the user registry. Nothing is downloaded.
+pub fn add_model(args: AddArgs) -> Added needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let session = open()?
+    let found = try { session.add(args.repo, args.force ?? false)? } catch { e => fail tool_error(e) }
+    let model = found.model
+    Added {
+        model_id: model.id.clone(),
+        repo: model.hf_repo.clone(),
+        added: found.added,
+        compat: model.compat,
+        gated: model.gated,
+        prompts: model.prompts,
+        size_bytes: found.size_bytes,
+        license: model.license.clone(),
+    }
+}
+
+pub fn probe_media(args: ProbeArgs) -> Probed needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let file = try { core.session.probe(args.path)? } catch { e => fail tool_error(e) }
+    probed(file.path, file.info)
+}
+
+/// Decodes a `GetTimelineInfo` reply.
+pub fn parse_timeline(json: str) -> Timeline fails { ToolError } {
+    try { std.json.decode<Timeline>(json)? } catch {
+        e => fail ToolError { message: "Resolve sent an unreadable GetTimelineInfo reply: ${e.format()}" },
+    }
+}
+
+pub fn resolve_timeline() -> Timeline needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ToolError } {
+    let json = try { core.session.timeline_json()? } catch { e => fail tool_error(e) }
+    parse_timeline(json)?
+}
+
+pub fn process_selection(args: SelectionArgs, on_step: Step -> bool) -> core.session.ResolveRun needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let session = open()?
+    let raw = core.job.Options { model_id: args.model_id.clone(), prompt: args.prompt.clone(), formats: args.formats.clone(), out_dir: args.out_dir.clone() }
+    let target: core.resolve_flow.Target = if args.item_ids is .Some(ids) { .Items { ids: ids.clone() } } else { .Playhead }
+    let cancelled = false
+    let frames: f64 = 0.0
+    try {
+        let opts = session.options(raw)?
+        session.resolve_run(target, move opts, { event =>
+            match event {
+                .StartingWorker => if on_step(.{ progress: 0.0, total: .None, message: "starting the worker" }) { cancelled = true },
+                .Rendering { .. } => {},
+                .Item { tick } => if tick.event is .Status { status } {
+                    if status is .Progress { progress } {
+                        // The flow runs one job per clip, so count reports rather than frames.
+                        frames += 1.0
+                        let message = "${progress.job_id}: ${progress.phase.name()} ${progress.done} frames"
+                        if on_step(.{ progress: frames, total: .None, message }) { cancelled = true }
+                    }
+                },
+            }
+            cancelled
+        })?
+    } catch { e => fail tool_error(e) }
+}
+
+/// What this machine has. Every missing piece is listed rather than failing the call.
+pub fn doctor() -> core.env.Diagnosis needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    core.env.diagnose()
+}

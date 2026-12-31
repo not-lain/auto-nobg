@@ -1,0 +1,400 @@
+/// The one orchestration layer over core. A front end parses its input, calls this, and
+/// formats what comes back. Every failure is an `Error`, so one catch arm handles it.
+namespace core.session
+
+/// Why an operation failed.
+pub enum Error {
+    Setup { reason: str },
+    /// What the caller asked for cannot be done as asked.
+    Usage { reason: str },
+    Options { error: core.job.OptionError },
+    Models { error: core.models.ModelError },
+    Worker { error: core.worker.WorkerError },
+    Bridge { error: core.bridge.BridgeError },
+    Resolve { error: core.resolve_flow.FlowError },
+    Probe { error: core.media.ProbeError },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Setup { reason } | .Usage { reason } => reason.clone(),
+        .Options { error } => error.message(),
+        .Models { error } => error.message(),
+        .Worker { error } => error.message(),
+        .Bridge { error } => error.message(),
+        .Resolve { error } => error.message(),
+        .Probe { error } => "cannot probe ${error.path}: ${error.reason}",
+    }
+}
+
+/// The request was wrong, as opposed to something failing while carrying it out.
+pub fn Error.usage(e: Error) -> bool {
+    match e {
+        .Usage { .. } | .Options { .. } => true,
+        .Models { error } => match error {
+            .Unknown { .. } | .BadRef { .. } | .FakeNotAllowed | .AlreadyBuiltIn { .. } | .BuiltInModel { .. } | .NotAdded { .. } => true,
+            .Unreadable { .. } | .BadUserFile { .. } | .WriteFailed { .. } | .Incompatible { .. } | .Unverified { .. } => false,
+        },
+        .Setup { .. } | .Worker { .. } | .Bridge { .. } | .Resolve { .. } | .Probe { .. } => false,
+    }
+}
+
+/// The worker refused a gated model.
+pub fn Error.gated(e: Error) -> bool {
+    match e {
+        .Worker { error } => error.kind() == .Some(.ModelGated),
+        _ => false,
+    }
+}
+
+priv fn setup_error(e: core.env.SetupError) -> Error {
+    .Setup { reason: e.reason.clone() }
+}
+
+priv fn model_ok<T>(move r: Result<T, core.models.ModelError>) -> T fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(error) => fail Error.Models { error },
+    }
+}
+
+priv fn worker_ok<T>(move r: Result<T, core.worker.WorkerError>) -> T fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(error) => fail Error.Worker { error },
+    }
+}
+
+priv fn flow_ok<T>(move r: Result<T, core.resolve_flow.FlowError>) -> T fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(error) => fail Error.Resolve { error },
+    }
+}
+
+priv fn env_ok<T>(move r: Result<T, core.env.SetupError>) -> T fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(e) => fail setup_error(e),
+    }
+}
+
+/// What a long operation reports. A true answer asks it to stop.
+pub enum Event {
+    /// A worker is about to start. The first start installs Python packages.
+    StartingWorker,
+    /// Resolve is rendering the clips it has to, `done` of them so far.
+    Rendering { done: u64 },
+    /// One input of a run moved on or ended.
+    Item { tick: core.batch.Tick },
+}
+
+/// This machine as one operation found it.
+pub struct Session {
+    setup: core.env.Setup,
+}
+
+pub fn Session.open() -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    Session { setup: env_ok(try core.env.detect())? }
+}
+
+/// The built-in and user models, read afresh.
+pub fn Session.manifest(s: Session) -> core.models.Manifest needs { std.sys.Fs } fails { Error } {
+    model_ok(try core.models.load_manifest(s.setup.resource_dir, s.setup.data_dir))?
+}
+
+/// The model `text` names: a registry id or `hf:owner/name`.
+pub fn Session.model(s: Session, text: str) -> core.models.Model needs { std.sys.Fs } fails { Error } {
+    let manifest = s.manifest()?
+    model_ok(try core.models.resolve(manifest, text, s.setup.allow_fake))?
+}
+
+/// `raw` checked against this machine's models.
+pub fn Session.options(s: Session, raw: core.job.Options) -> core.job.JobOptions needs { std.sys.Fs } fails { Error } {
+    let manifest = s.manifest()?
+    try { core.job.Options.validate(raw, manifest, s.setup.allow_fake)? } catch {
+        error => fail Error.Options { error },
+    }
+}
+
+pub fn Session.tools(s: Session) -> core.pipeline.Tools fails { Error } {
+    core.pipeline.Tools {
+        ffmpeg: env_ok(try core.env.required(s.setup.ffmpeg, "ffmpeg"))?,
+        ffprobe: env_ok(try core.env.required(s.setup.ffprobe, "ffprobe"))?,
+    }
+}
+
+pub fn Session.launch(s: Session) -> core.worker.Launch fails { Error } {
+    let uv = env_ok(try core.env.required(s.setup.uv, "uv"))?
+    core.env.worker_launch(uv, s.setup.resource_dir, s.setup.data_dir, s.setup.accel)
+}
+
+/// Starts a worker, hands it to `f`, and shuts it down however `f` ends.
+pub fn with_worker<T, E>(launch: core.worker.Launch, f: (mut core.worker.WorkerClient) -> T fails E) -> T needs { std.sys.Env, std.sys.Process } fails { Error, E } {
+    let worker = match move try core.worker.start(launch) {
+        .Ok(started) => started,
+        .Err(error) => fail Error.Worker { error },
+    }
+    defer core.worker.shutdown(move worker)
+    f(mut worker)?
+}
+
+pub fn hello(mut worker: core.worker.WorkerClient) -> core.worker.Hello fails { Error } {
+    worker_ok(try core.worker.hello(mut worker))?
+}
+
+// Models
+
+pub struct ListedModel {
+    model: core.models.Model,
+    status: Option<core.worker.ModelStatus>,
+}
+
+pub struct ModelListing {
+    default_id: str,
+    models: Vec<ListedModel>,
+    /// Why some download states are unknown.
+    status_error: Option<str>,
+}
+
+/// The visible models, without asking a worker about them.
+pub fn Session.list_models(s: Session) -> ModelListing needs { std.sys.Fs } fails { Error } {
+    let manifest = s.manifest()?
+    let models: Vec<ListedModel> = []
+    for model in manifest.visible(s.setup.allow_fake) { models.push(.{ model: model.clone(), status: .None }) }
+    ModelListing { default_id: manifest.default_id.clone(), models, status_error: .None }
+}
+
+priv fn ask_status(mut worker: core.worker.WorkerClient, mut listing: ModelListing) {
+    for i in 0..listing.models.len() {
+        match move try core.worker.status(mut worker, listing.models[i].model.id) {
+            .Ok(status) => listing.models[i].status = .Some(status),
+            .Err(e) => listing.status_error = .Some(e.message()),
+        }
+    }
+}
+
+/// `list_models` with each model's download state. A worker that will not start leaves
+/// the states unknown, and says why.
+pub fn Session.model_states(s: Session) -> ModelListing needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let listing = s.list_models()?
+    try {
+        with_worker<(), Error>(s.launch()?, { mut w => ask_status(mut w, mut listing) })?
+    } catch {
+        e => listing.status_error = .Some(e.message()),
+    }
+    listing
+}
+
+/// Downloads a model's weights.
+pub fn Session.pull(s: Session, id: str, on_event: core.worker.Event -> bool) -> core.worker.Pulled needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let model = s.model(id)?
+    with_worker<core.worker.Pulled, Error>(s.launch()?, { mut w => worker_ok(try core.worker.pull(mut w, model.id, on_event))? })?
+}
+
+/// Live Hub search. Without `all`, the repos nobg cannot load are left out.
+pub fn Session.search(s: Session, query: str, limit: u64, all: bool) -> Vec<core.models.HubResult> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if limit < 1 || limit > 50 { fail Error.Usage { reason: "limit must be from 1 to 50" } }
+    let results = with_worker<Vec<core.models.HubResult>, Error>(s.launch()?, { mut w => worker_ok(try core.worker.search(mut w, query, limit, !all))? })?
+    core.models.listed(results, all)
+}
+
+/// One repo's facts, without downloading it.
+pub fn Session.inspect(s: Session, text: str) -> core.models.HubResult needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let repo = model_ok(try core.models.parse_repo(text))?
+    with_worker<core.models.HubResult, Error>(s.launch()?, { mut w => worker_ok(try core.worker.inspect(mut w, repo))? })?
+}
+
+pub struct Added {
+    model: core.models.Model,
+    /// False when it was already there.
+    added: bool,
+    size_bytes: Option<u64>,
+}
+
+/// Inspects a repo and saves it to the user registry. Nothing is downloaded.
+pub fn Session.add(s: Session, text: str, force: bool) -> Added needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let repo = model_ok(try core.models.parse_repo(text))?
+    // A broken user file is reported before the worker starts, not after.
+    let _ = s.manifest()?
+    let found = s.inspect(repo)?
+    let builtin = model_ok(try core.models.load_builtin(s.setup.resource_dir))?
+    let model = model_ok(try core.models.addable(builtin, found, force))?
+    let added = model_ok(try core.models.add_user(s.setup.data_dir, model))?
+    Added { model, added, size_bytes: found.size_bytes }
+}
+
+/// Removes a model the user added, and returns its id.
+pub fn Session.remove_model(s: Session, text: str) -> str needs { std.sys.Fs } fails { Error } {
+    let builtin = model_ok(try core.models.load_builtin(s.setup.resource_dir))?
+    model_ok(try core.models.remove_user(builtin, s.setup.data_dir, text))?
+}
+
+// Media
+
+/// `path` made absolute against the working directory.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let cwd = try { std.path.resolve(".")? } catch {
+        std.sys.IoError { .. } => fail Error.Setup { reason: "cannot read the working directory" },
+    }
+    core.batch.absolute(cwd, path)
+}
+
+pub struct ProbedFile {
+    path: str,
+    info: core.media.MediaInfo,
+}
+
+/// What ffprobe says about one file. Needs no resources, only ffprobe.
+pub fn probe(path: str) -> ProbedFile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if path.is_empty() { fail Error.Usage { reason: "an input path is empty" } }
+    let full = absolute(path)?
+    let kind = try { std.sys.Fs.stat(full)?.kind } catch {
+        std.sys.IoError { .. } => fail Error.Usage { reason: "file not found: $full" },
+    }
+    if kind is .Dir { fail Error.Usage { reason: "not a file: $full" } }
+    let ffprobe = env_ok(try core.env.tool("ffprobe"))?
+    let info = try { core.media.probe(ffprobe, full)? } catch {
+        core.media.ProbeError { path: at, reason } => fail Error.Probe { error: .{ path: at.clone(), reason: reason.clone() } },
+    }
+    ProbedFile { path: full, info }
+}
+
+// Runs
+
+/// Files, folders and globs to process.
+pub struct BatchRequest {
+    inputs: Vec<str>,
+    recursive: bool = false,
+    skip_existing: bool = false,
+    fail_fast: bool = false,
+}
+
+/// Expands the request, skips what is complete, and runs the rest into `opts.out_dir`.
+pub fn Session.batch(s: Session, request: BatchRequest, move opts: core.job.JobOptions, on_event: Event -> bool) -> core.batch.Report needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let tools = s.tools()?
+    if opts.out_dir.is_empty() { fail Error.Usage { reason: "out_dir must not be empty" } }
+    opts.out_dir = absolute(opts.out_dir)?
+    let inputs: Vec<str> = []
+    for input in request.inputs {
+        if input.is_empty() { fail Error.Usage { reason: "an input path is empty" } }
+        inputs.push(absolute(input)?)
+    }
+    let found = core.batch.expand(inputs, request.recursive, opts.out_dir)
+    let skip_with: Option<str> = if request.skip_existing { .Some(tools.ffprobe.clone()) } else { .None }
+    let plan = try { core.batch.plan(found, move opts, skip_with)? } catch {
+        core.batch.Refused { message } => fail Error.Usage { reason: message.clone() },
+    }
+    let run = s.run_plan(plan, request.fail_fast, on_event)?
+    core.batch.summarize(plan.opts.model_id, run.results.clone())
+}
+
+/// Runs a plan, on one worker unless a job takes it down, and then on a new one. A plan
+/// with nothing to run starts none. Items report as `Event.Item`, in plan order.
+pub fn Session.run_plan(s: Session, plan: core.batch.Plan, fail_fast: bool, on_event: Event -> bool) -> core.batch.Progressed needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let run = core.batch.Progressed {}
+    s.drive(plan, fail_fast, mut run, on_event)?
+    run
+}
+
+priv fn Session.drive(s: Session, plan: core.batch.Plan, fail_fast: bool, mut run: core.batch.Progressed, on_event: Event -> bool) needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if plan.pending() == 0 {
+        let report = core.batch.settle(plan, fail_fast, { tick => on_event(.Item { tick: tick.clone() }) })
+        for r in report.results { run.results.push(r.clone()) }
+        return
+    }
+    let tools = s.tools()?
+    let launch = s.launch()?
+    if !run.cancelled && on_event(.StartingWorker) { run.cancelled = true }
+    let started = false
+    while run.results.len() < plan.items.len() {
+        let outcome = try with_worker<(), Error>(launch, { mut w =>
+            core.batch.run_on(mut w, tools, plan, fail_fast, mut run, { tick => on_event(.Item { tick: tick.clone() }) })
+        })
+        if outcome is .Err(e) {
+            // Nothing ran yet: the run as a whole failed.
+            if !started { fail e.clone() }
+            core.batch.abandon(plan, mut run, e.message(), { tick => on_event(.Item { tick: tick.clone() }) })
+        }
+        started = true
+    }
+}
+
+// Resolve
+
+/// The mailbox this user's script in Resolve watches.
+pub fn open_bridge() -> core.bridge.Bridge needs { std.sys.Env, std.sys.Process } fails { Error } {
+    core.bridge.Bridge { dir: env_ok(try core.bridge.mailbox())? }
+}
+
+/// The raw `GetTimelineInfo` reply.
+pub fn timeline_json() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let bridge = open_bridge()?
+    try { core.bridge.call(mut bridge, "GetTimelineInfo", "{}", std.time.millis(30_000))? } catch {
+        error => fail Error.Bridge { error },
+    }
+}
+
+@derive(std.Json)
+pub struct ResolveRun {
+    out_dir: str,
+    placed: Vec<core.resolve_flow.Placed>,
+    /// `name: why` for each clip that was not done.
+    failed: Vec<str>,
+}
+
+/// A new folder per run unless the user names one: Resolve keeps the files it imported,
+/// so the default never overwrites one.
+pub fn resolve_out_dir(data_dir: str, timeline: str, unix_ms: u64) -> str {
+    let name = core.ffmpeg.safe_file_name(timeline)
+    let name = if name.trim().is_empty() { "timeline" } else { name.clone() }
+    core.join(core.join(data_dir, "resolve-out"), "${name}_$unix_ms")
+}
+
+/// Processes timeline clips and imports the results above them. `opts.out_dir` may be
+/// empty. A clip that fails is reported and the rest carry on. Item events are in the
+/// order of the clips.
+pub fn Session.resolve_run(
+    s: Session,
+    target: core.resolve_flow.Target,
+    move opts: core.job.JobOptions,
+    on_event: Event -> bool,
+) -> ResolveRun needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    // Missing tools are reported before anything touches Resolve.
+    let _ = s.tools()?
+    let _ = s.launch()?
+    if !opts.out_dir.is_empty() { opts.out_dir = absolute(opts.out_dir)? }
+    let bridge = open_bridge()?
+    // Fail in two seconds when Resolve is not listening, before the worker starts.
+    try { core.bridge.ping(mut bridge)? } catch {
+        error => fail Error.Bridge { error },
+    }
+    let targets = flow_ok(try core.resolve_flow.find_targets(mut bridge, target))?
+    if opts.out_dir.is_empty() {
+        opts.out_dir = resolve_out_dir(s.setup.data_dir, targets.timeline, std.sys.Clock.wall().ns.to_u64() / 1_000_000)
+    }
+    let out_dir = opts.out_dir.clone()
+    let clips = flow_ok(try core.resolve_flow.clip_sources(mut bridge, targets.ids))?
+    let run = core.batch.Progressed {}
+    let renders = flow_ok(try core.resolve_flow.render(mut bridge, core.resolve_flow.needing_render(clips), core.join(out_dir, "renders"), { done =>
+        if on_event(.Rendering { done }) { run.cancelled = true }
+        run.cancelled
+    }))?
+    let plan = core.resolve_flow.plan_clips(clips, renders, move opts)
+    s.drive(plan, false, mut run, on_event)?
+
+    let entries: Vec<core.resolve_flow.ImportEntry> = []
+    for pair in run.finished {
+        for entry in move core.resolve_flow.import_entries(clips[pair.0].item_id, pair.1) { entries.push(move entry) }
+    }
+    let failed: Vec<str> = []
+    for i in 0..run.results.len() {
+        let result = run.results[i]
+        if result.status == core.batch.ItemStatus.Done { continue }
+        let name = if clips[i].name.is_empty() { clips[i].item_id.clone() } else { clips[i].name.clone() }
+        let why: str = if result.error is .Some(message) { message.clone() } else { result.status.name() }
+        failed.push("$name: $why")
+    }
+    let placed = flow_ok(try core.resolve_flow.import_all(mut bridge, move entries))?
+    ResolveRun { out_dir, placed, failed }
+}

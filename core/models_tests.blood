@@ -1,0 +1,160 @@
+namespace core.models
+
+const REGISTRY: str = r#"{"version":1,"default":"a","models":[
+ {"id":"a","name":"A","hf_repo":"x/a","loader":"auto","gated":false,"resolution":1024,"prompts":false,"params":"1B","license":"MIT","description":"d"},
+ {"id":"fake","name":"Fake","hf_repo":"","loader":"fake","gated":false,"resolution":0,"prompts":false,"params":"0","license":"n/a","description":"t","hidden":true}]}"#
+
+priv fn found(repo: str, compat: Compat) -> HubResult {
+    HubResult { repo: repo.clone(), model_id: "hf:$repo", loader: .Some("auto"), compat, license: .Some("mit") }
+}
+
+priv fn why(text: str) -> str fails { ModelError } {
+    let m = parse(REGISTRY)?
+    try {
+        let _ = resolve(m, text, false)?
+        "resolved"
+    } catch {
+        e => e.message(),
+    }
+}
+
+priv fn add_outcome(repo: str, compat: Compat, force: bool) -> str fails { ModelError } {
+    let m = parse(REGISTRY)?
+    let result = found(repo, compat)
+    result.reason = .Some("why not")
+    try {
+        addable(m, result, force)?.id.clone()
+    } catch {
+        e => e.message(),
+    }
+}
+
+priv fn remove_outcome(data_dir: str, text: str) -> str needs { std.sys.Fs } fails { ModelError } {
+    let m = parse(REGISTRY)?
+    try { remove_user(m, data_dir, text)? } catch {
+        e => e.message(),
+    }
+}
+
+priv fn load_message(data_dir: str) -> str needs { std.sys.Fs } {
+    try {
+        "${load_user(data_dir)?.len()} models"
+    } catch {
+        e => e.message(),
+    }
+}
+
+test "finds a model and reads the default" {
+    let m = parse(REGISTRY)?
+    assert m.default_id == "a"
+    let a = find(m, "a", false)?
+    assert a.hf_repo == "x/a" && a.resolution == 1024 && !a.hidden
+    assert a.source == ModelSource.BuiltIn && a.compat == Compat.Verified
+}
+
+test "fake needs permission, unknown ids are refused" {
+    let m = parse(REGISTRY)?
+    assert find(m, "fake", true)?.hidden
+    try {
+        let _ = find(m, "fake", false)?
+        assert false
+    } catch {
+        e => assert e.message().contains("AUTONOBG_ALLOW_FAKE"),
+    }
+    try {
+        let _ = find(m, "nope", true)?
+        assert false
+    } catch {
+        e => assert e.message().contains("nope"),
+    }
+}
+
+test "garbage registry is unreadable" {
+    assert (try parse("{}")).is_err()
+}
+
+test "a reference is a registry id or a Hub repo" {
+    assert parse_model_ref("sam3")? is .Builtin { .. }
+    assert parse_repo("hf:ZhengPeng7/BiRefNet")? == "ZhengPeng7/BiRefNet"
+    assert parse_repo("ZhengPeng7/BiRefNet_HR-matting.v2")? == "ZhengPeng7/BiRefNet_HR-matting.v2"
+    for bad in ["hf:noslash", "a/b/c", "hf:", "", "../x", "o/", "/n", "o/na me", "http://x/y"] {
+        assert (try parse_model_ref(bad)).is_err()
+    }
+}
+
+test "a Hub repo resolves without being added, under the id the worker gets" {
+    let m = parse(REGISTRY)?
+    for text in ["o/n", "hf:o/n"] {
+        let got = resolve(m, text, false)?
+        assert got.id == "hf:o/n" && got.source == ModelSource.Hub && got.hf_repo == "o/n" && got.prompts
+    }
+    assert resolve(m, "a", false)?.id == "a"
+    assert why("nope")?.contains("unknown model 'nope'")
+    assert why("fake")?.contains("AUTONOBG_ALLOW_FAKE")
+    assert why("hf:bad")?.contains("hf:owner/name")
+    let merged = merge(m, [addable(m, found("o/n", .Likely), false)?])
+    let added = resolve(merged, "o/n", false)?
+    assert added.source == ModelSource.User && added.license == "mit" && !added.prompts
+    assert merged.models.len() == 3 && merged.default_id == "a" && merged.models[0].id == "a"
+}
+
+test "only a repo that may load and is not built in can be added" {
+    for compat in [Compat.Verified, .Compatible, .Likely] {
+        assert add_outcome("o/n", compat, false)? == "hf:o/n"
+    }
+    assert add_outcome("o/n", .Unknown, false)?.contains("could not be checked: why not")
+    assert add_outcome("o/n", .Unknown, true)? == "hf:o/n"
+    for force in [false, true] {
+        assert add_outcome("o/n", .Incompatible, force)? == "o/n is not a nobg-compatible model: why not"
+    }
+    assert add_outcome("X/A", .Verified, false)?.contains("already built in as 'a'")
+}
+
+test "incompatible rows are listed only when all are asked for, in the order given" {
+    let rows: Vec<HubResult> = [found("o/a", .Compatible), found("o/b", .Incompatible), found("o/c", .Unknown)]
+    let some = listed(rows, false)
+    assert some.len() == 2 && some[0].repo == "o/a" && some[1].repo == "o/c"
+    assert listed(rows, true).len() == 3
+}
+
+test "the worker's compat values and reason are read" {
+    let row = std.json.decode<HubResult>(r#"{"repo":"o/n","model_id":"hf:o/n","compat":"incompatible","reason":"remote code","loader":null}"#)?
+    assert row.compat == Compat.Incompatible && row.reason == .Some("remote code")
+    assert std.json.decode<HubResult>(r#"{"repo":"o/n","model_id":"hf:o/n","compat":"compatible","reason":null}"#)?.compat == Compat.Compatible
+}
+
+test "adding is idempotent, removing keeps the others, built-ins stay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("autonobg-models")?.keep()
+        let dir = core.join(tmp, "data")
+        let m = parse(REGISTRY)?
+        assert load_user(dir)?.is_empty()
+        assert add_user(dir, addable(m, found("o/one", .Likely), false)?)?
+        assert add_user(dir, addable(m, found("o/two", .Verified), false)?)?
+        assert !add_user(dir, addable(m, found("o/one", .Likely), false)?)?
+        let saved = load_user(dir)?
+        assert saved.len() == 2 && saved[0].id == "hf:o/one" && saved[1].compat == Compat.Verified
+        assert saved[0].source == ModelSource.User
+        assert std.sys.Fs.read_text(user_path(dir))?.contains("\"source\": \"user\"")
+        assert std.sys.Fs.list(dir)?.len() == 1
+        assert remove_outcome(dir, "a")?.contains("built in")
+        assert remove_outcome(dir, "o/none")?.contains("not in your models")
+        assert remove_outcome(dir, "o/one")? == "hf:o/one"
+        let left = load_user(dir)?
+        assert left.len() == 1 && left[0].id == "hf:o/two"
+    }
+}
+
+test "a corrupt user file is an error and is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("autonobg-models")?.keep()
+        let m = parse(REGISTRY)?
+        let path = user_path(tmp)
+        for bad in ["{\"version\":1,\"models\":[", r#"{"version":1,"models":[{"id":"a","name":"A","hf_repo":"o/n"}]}"#, r#"{"version":2,"models":[]}"#] {
+            std.sys.write_text(path, bad)?
+            assert load_message(tmp).contains("models.user.json")
+            assert (try add_user(tmp, addable(m, found("o/n", .Likely), false)?)).is_err()
+            assert std.sys.Fs.read_text(path)? == bad
+        }
+    }
+}

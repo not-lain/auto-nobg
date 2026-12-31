@@ -1,0 +1,97 @@
+namespace core.job
+
+priv fn allowed(state: JobState, event: JobEvent) -> Option<JobState> {
+    let table: Vec<(JobState, JobEvent, JobState)> = [
+        (.Queued, .ProbeStarted, .Probing),
+        (.Probing, .RunStarted, .Running),
+        (.Running, .Succeeded, .Done),
+        (.Queued, .Errored, .Failed),
+        (.Probing, .Errored, .Failed),
+        (.Running, .Errored, .Failed),
+        (.Queued, .CancelRequested, .Cancelled),
+        (.Probing, .CancelRequested, .Cancelled),
+        (.Running, .CancelRequested, .Cancelled),
+    ]
+    for row in table {
+        if row.0 == state && row.1 == event { return .Some(row.2) }
+    }
+    .None
+}
+
+test "every state and event pair" {
+    let states: Vec<JobState> = [.Queued, .Probing, .Running, .Done, .Failed, .Cancelled]
+    let events: Vec<JobEvent> = [.ProbeStarted, .RunStarted, .Succeeded, .Errored, .CancelRequested]
+    for s in states {
+        for e in events {
+            match step(s, e) {
+                .Ok(next) => assert allowed(s, e) == .Some(next),
+                .Err(bad) => {
+                    assert allowed(s, e).is_none()
+                    assert bad == BadTransition { state: s, event: e }
+                },
+            }
+        }
+    }
+}
+
+priv fn info() -> core.media.MediaInfo {
+    core.media.MediaInfo { width: 320, height: 240, fps: .{ num: 24, den: 1 }, frames: 48, duration_s: 2.0, has_audio: false, pix_fmt: "yuv420p", is_image: false }
+}
+
+test "plan builds the job.run params" {
+    let opts = JobOptions { model_id: "fake", formats: [.ProRes4444, .Matte], out_dir: "out", temporal_smooth: 0.5, batch_size: 4 }
+    let p = plan("j1", "in.mp4", "clip", info(), .Some(.{ start: 12, end: 36 }), opts, "ffmpeg")
+    assert p.frames == 24
+    assert p.width == 320 && p.height == 240
+    assert p.outputs.len() == 2
+    assert p.outputs[0].kind == core.ffmpeg.OutputKind.ProRes4444 && p.outputs[0].pix_fmt == "rgba"
+    assert p.outputs[1].kind == core.ffmpeg.OutputKind.Matte && p.outputs[1].pix_fmt == "gray"
+    assert p.outputs[1].path == core.join("out", "clip_matte.mov")
+    assert p.outputs[1].staging == core.join("out", ".clip_matte.partial.mov")
+    assert p.outputs[1].encode_argv[p.outputs[1].encode_argv.len() - 1] == p.outputs[1].staging
+    assert !p.outputs[1].encode_argv.contains(p.outputs[1].path)
+    assert p.decode_argv.contains("in.mp4")
+    let json = std.json.encode(p)
+    assert json.contains("\"job_id\":\"j1\"")
+    assert json.contains("\"prompt\":null")
+    assert json.contains("\"temporal_smooth\":0.5")
+    assert json.contains("\"batch_size\":4")
+    assert json.contains("\"half\":true")
+}
+
+test "plan without a range takes every frame and keeps the prompt" {
+    let opts = JobOptions { model_id: "sam3", prompt: .Some("the dog"), formats: [.PngSeq], out_dir: "out" }
+    let p = plan("j2", "in.mp4", "clip", info(), .None, opts, "ffmpeg")
+    assert p.frames == 48
+    assert std.json.encode(p).contains("\"prompt\":\"the dog\"")
+}
+
+priv fn registry() -> core.models.Manifest fails { core.models.ModelError } {
+    core.models.parse(r#"{"version":1,"default":"a","models":[{"id":"a","name":"A","loader":"auto"},{"id":"s","name":"S","loader":"sam3","prompts":true},{"id":"fake","name":"F","loader":"fake","hidden":true}]}"#)?
+}
+
+test "a prompt is refused by a model that takes none, and optional for one that does" {
+    let manifest = registry()?
+    let refused = try Options.validate(.{ prompt: .Some("the dog") }, manifest, false)
+    assert refused.is_err()
+    assert Options.validate(.{ prompt: .Some("  ") }, manifest, false)?.prompt.is_none()
+    assert Options.validate(.{ model_id: .Some("s") }, manifest, false)?.prompt.is_none()
+    assert Options.validate(.{ model_id: .Some("s"), prompt: .Some("the dog") }, manifest, false)?.prompt == .Some("the dog")
+}
+
+test "device names round trip" {
+    for name in ["auto", "cuda", "mps", "cpu"] {
+        let .Some(device) = Device.parse(name) else {
+            assert false
+            return
+        }
+        assert device.name() == name
+    }
+    assert Device.parse("tpu").is_none()
+}
+
+test "the test model and hidden ones are offered only when allowed" {
+    let manifest = registry()?
+    assert manifest.visible(false).len() == 2
+    assert manifest.visible(true).len() == 3
+}

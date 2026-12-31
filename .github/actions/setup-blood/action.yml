@@ -1,0 +1,117 @@
+name: Setup Blood
+description: Install a pinned Blood toolchain and the Clang it needs (Linux x86_64/arm64, macOS arm64, Windows x86_64)
+
+inputs:
+  version:
+    description: Blood version, without the leading v. Keep in step with workspace.blood.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The checksums live here, not in the release: a replaced release must not pass.
+    # For a new version, copy its four lines from the release's SHA256SUMS.txt.
+    - name: Resolve Blood archive
+      id: blood
+      shell: bash
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)   platform=linux-x86_64.tar.gz ;;
+          Linux-ARM64) platform=linux-arm64.tar.gz ;;
+          macOS-ARM64) platform=macos-arm64.tar.gz ;;
+          Windows-X64) platform=windows-x86_64.zip ;;
+          *) echo "::error::Blood has no build for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        case "${BLOOD_VER}/${platform}" in
+          0.0.28/linux-x86_64.tar.gz) sha256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+          0.0.28/linux-arm64.tar.gz)  sha256=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
+          0.0.28/macos-arm64.tar.gz)  sha256=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+          0.0.28/windows-x86_64.zip)  sha256=096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b ;;
+          *) echo "::error::No committed SHA256 for Blood ${BLOOD_VER} (${platform}). Add it to .github/actions/setup-blood/action.yml."; exit 1 ;;
+        esac
+        echo "archive=blood-${BLOOD_VER}-${platform}" >> "$GITHUB_OUTPUT"
+        echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+    - name: Cache ~/.blood
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.blood
+        key: blood-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.sha256 }}-${{ hashFiles('package.lock') }}
+        restore-keys: blood-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.sha256 }}-
+
+    - name: Install Blood
+      shell: bash
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+        ARCHIVE: ${{ steps.blood.outputs.archive }}
+        SHA256: ${{ steps.blood.outputs.sha256 }}
+      run: |
+        set -euo pipefail
+        dir="$HOME/.blood/toolchains/v${BLOOD_VER}"
+        # Windows zips keep the executables in bin/, tarballs keep them at the root.
+        if [ "$RUNNER_OS" = Windows ]; then bindir="$dir/bin"; exe=blood.exe; else bindir="$dir"; exe=blood; fi
+
+        if [ ! -x "$bindir/$exe" ]; then
+          tmp="$(mktemp -d)"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}"
+          curl -fsSL --retry 3 "$base/$ARCHIVE" -o "$tmp/$ARCHIVE"
+          (
+            cd "$tmp"
+            echo "$SHA256  $ARCHIVE" > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          case "$ARCHIVE" in
+            *.zip) 7z x -y -bd "-o$dir" "$tmp/$ARCHIVE" >/dev/null ;;  # Windows runners have 7z, not unzip
+            *) tar -xzf "$tmp/$ARCHIVE" -C "$dir" ;;
+          esac
+          rm -rf "$tmp"
+        fi
+
+        if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$bindir" >> "$GITHUB_PATH"; else echo "$bindir" >> "$GITHUB_PATH"; fi
+        if [ "${RUNNER_OS}-${RUNNER_ARCH}" = Linux-ARM64 ]; then echo "BLOOD_CPU=generic" >> "$GITHUB_ENV"; fi
+
+    - name: Ensure Clang
+      shell: bash
+      run: |
+        set -euo pipefail
+        major() { "$1" --version 2>/dev/null | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -n1; }
+        at_least() { v="$(major "$1")"; [ -n "$v" ] && [ "$v" -ge "$2" ]; }
+        case "$RUNNER_OS" in
+          Linux)
+            # 19, not 16: Blood's native ui package requires it on Linux.
+            find_clang() {
+              for c in clang clang-23 clang-22 clang-21 clang-20 clang-19; do
+                if command -v "$c" >/dev/null && at_least "$c" 19; then command -v "$c"; return 0; fi
+              done
+              return 1
+            }
+            if ! cc="$(find_clang)"; then
+              sudo apt-get update
+              sudo apt-get install -y clang-19 lld-19
+              cc="$(find_clang)"
+            fi
+            echo "BLOOD_CC=$cc" >> "$GITHUB_ENV"
+            ;;
+          macOS)
+            at_least clang 16 || { echo "::error::Apple clang 16+ is required"; exit 1; }
+            ;;
+          Windows)
+            llvm="/c/Program Files/LLVM/bin"
+            if ! at_least "$llvm/clang.exe" 16; then choco install llvm --version 20.1.8 -y --no-progress; fi
+            at_least "$llvm/clang.exe" 16
+            cygpath -w "$llvm" >> "$GITHUB_PATH"
+            echo "BLOOD_CC=$(cygpath -w "$llvm/clang.exe")" >> "$GITHUB_ENV"
+            ;;
+        esac
+
+    - name: Show versions
+      shell: bash
+      run: |
+        blood --version
+        "${BLOOD_CC:-clang}" --version

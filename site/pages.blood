@@ -1,0 +1,200 @@
+/// The pure parts of the generator: page registry, navigation, link rewriting and the layout.
+namespace site
+
+/// One page of the site. `slug` names the output file, so `x.md` must have slug `x`
+/// for links between Markdown files to resolve.
+pub struct Page {
+    slug: str,
+    title: str,
+    source: str,
+}
+
+/// One output file.
+pub struct File {
+    name: str,
+    text: str,
+}
+
+/// Every page, in sidebar order.
+pub fn pages() -> Vec<Page> {
+    [
+        Page { slug: "index", title: "Overview", source: "site/content/index.md" },
+        Page { slug: "install", title: "Install", source: "site/content/install.md" },
+        Page { slug: "quickstart", title: "Quick start", source: "site/content/quickstart.md" },
+        Page { slug: "app", title: "Desktop app", source: "site/content/app.md" },
+        Page { slug: "cli", title: "CLI reference", source: "site/content/cli.md" },
+        Page { slug: "models", title: "Models", source: "site/content/models.md" },
+        Page { slug: "mcp", title: "MCP server", source: "site/content/mcp.md" },
+        Page { slug: "resolve", title: "DaVinci Resolve", source: "site/content/resolve.md" },
+        Page { slug: "architecture", title: "Architecture", source: "site/content/architecture.md" },
+        Page { slug: "protocol", title: "Worker protocol", source: "docs/protocol.md" },
+        Page { slug: "bridge", title: "Resolve bridge", source: "docs/bridge.md" },
+        Page { slug: "faq", title: "FAQ", source: "site/content/faq.md" },
+    ]
+}
+
+pub const NOT_FOUND: str = "# Page not found\n\nNothing lives at this address. Go back to the [overview](index.md).\n"
+
+pub const STYLE_LINK: str = "<link rel=\"stylesheet\" href=\"style.css\">"
+
+/// The sidebar list. `current` is the slug of the page being rendered.
+pub fn nav(all: Vec<Page>, current: str) -> str {
+    let out = "<ul>\n"
+    for page in all {
+        let mark = if page.slug == current { " aria-current=\"page\"" } else { "" }
+        out.push("<li><a href=\"${page.slug}.html\"$mark>${html.escape_text(page.title)}</a></li>\n")
+    }
+    out.push("</ul>")
+    out
+}
+
+/// `page.md#part` becomes `page.html#part`. Directories are dropped because the site is flat.
+/// URLs with a scheme are returned unchanged.
+pub fn rewrite_url(url: str) -> str {
+    if is_external(url) { return url.clone() }
+    let parts = url.split("#")
+    let path = parts[0].clone()
+    if !path.ends_with(".md") { return url.clone() }
+    let segments = path.split("/")
+    let file = segments[segments.len() - 1].clone()
+    let out = "${file[0..file.len() - 3]}.html"
+    if parts.len() > 1 { out.push("#${parts[1]}") }
+    out
+}
+
+pub fn is_external(url: str) -> bool {
+    url.contains("://") || url.starts_with("mailto:")
+}
+
+/// The value of every `href` in `html`, in order. Text and code never match because
+/// the renderer escapes their quotes.
+pub fn hrefs(page: str) -> Vec<str> {
+    let parts = page.split("href=\"")
+    let out: Vec<str> = []
+    for i in 1..parts.len() {
+        out.push(parts[i].split("\"")[0].clone())
+    }
+    out
+}
+
+/// Applies `rewrite_url` to every `href` in `html`.
+pub fn rewrite_links(page: str) -> str {
+    let parts = page.split("href=\"")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let pieces = parts[i].split("\"")
+        pieces[0] = rewrite_url(pieces[0])
+        out.push("href=\"${std.text.join(pieces, "\"")}")
+    }
+    out
+}
+
+/// Markdown to an HTML fragment with heading ids and site-local links. Raw HTML is escaped.
+pub fn render_markdown(source: str) -> str {
+    let options = md.Options.gfm()
+    options.heading_ids = true
+    let body = md.to_html_with(source, options)
+    // Wide tables scroll inside their own box on narrow screens.
+    rewrite_links(body)
+        .replace("<table>", "<div class=\"table\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table>")
+        .replace("</table>", "</table></div>")
+        .replace("<pre>", "<pre tabindex=\"0\">")
+}
+
+/// The value of every `src` in `page`, in order.
+pub fn srcs(page: str) -> Vec<str> {
+    let parts = page.split(" src=\"")
+    let out: Vec<str> = []
+    for i in 1..parts.len() {
+        out.push(parts[i].split("\"")[0].clone())
+    }
+    out
+}
+
+/// Every local link or image that points at a missing file or a missing heading, as
+/// `page: url`. `images` names the files copied beside the pages.
+pub fn broken_links(files: Vec<File>, images: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in files {
+        if !file.name.ends_with(".html") { continue }
+        for url in srcs(file.text) {
+            if !is_external(url) && !images.contains(url) { out.push("${file.name}: $url") }
+        }
+        for url in hrefs(file.text) {
+            if is_external(url) || images.contains(url) { continue }
+            let parts = url.split("#")
+            let target = if parts[0].is_empty() { file.name.clone() } else { parts[0].clone() }
+            if !resolves(files, target, if parts.len() > 1 { parts[1].clone() } else { "" }) {
+                out.push("${file.name}: $url")
+            }
+        }
+    }
+    out
+}
+
+priv fn resolves(files: Vec<File>, name: str, anchor: str) -> bool {
+    for file in files {
+        if file.name == name {
+            return anchor.is_empty() || file.text.contains("id=\"$anchor\"")
+        }
+    }
+    false
+}
+
+priv const DRIP: str = """
+<svg class="drip" viewBox="0 0 1200 48" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<path d="M0 0H1200V8C1170 8 1168 30 1156 30S1142 8 1112 8H1010C992 8 992 20 984 20S976 8 958 8H842C818 8 820 42 806 42S794 8 768 8H640C626 8 626 18 619 18S612 8 598 8H470C446 8 448 34 434 34S422 8 398 8H300C284 8 283 24 275 24S266 8 250 8H132C110 8 112 38 99 38S88 8 64 8H0Z"/>
+<circle class="drop" cx="806" cy="40" r="4"/>
+</svg>
+"""
+
+priv const SCRIPT: str = """
+<script>
+(function () {
+  var button = document.querySelector('.nav-toggle');
+  var nav = document.getElementById('nav');
+  button.addEventListener('click', function () {
+    var open = nav.classList.toggle('open');
+    button.setAttribute('aria-expanded', String(open));
+  });
+})();
+</script>
+"""
+
+/// A whole HTML document. `body` and `nav` are trusted HTML, `title` is text.
+pub fn layout(title: str, nav: str, body: str, style: str) -> str {
+    let name = html.escape_text(title)
+    """
+<!doctype html>
+<html lang="en" class="no-js">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$name | auto-nobg</title>
+<meta name="description" content="Local AI background removal for DaVinci Resolve and standalone use.">
+<meta name="theme-color" content="#0b0507">
+$style
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header>
+<div class="bar">
+<a class="brand" href="index.html">auto-nobg</a>
+<button type="button" class="nav-toggle" aria-controls="nav" aria-expanded="false">Menu</button>
+</div>
+$DRIP</header>
+<div class="shell">
+<nav id="nav" aria-label="Documentation">
+$nav
+</nav>
+<main id="content">
+$body</main>
+</div>
+<footer>
+<p>auto-nobg runs on your machine. <a href="https://github.com/not-lain/auto-nobg">Source on GitHub</a>. This site is generated by Blood.</p>
+</footer>
+$SCRIPT</body>
+</html>
+"""
+}

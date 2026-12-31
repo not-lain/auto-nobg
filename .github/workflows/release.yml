@@ -1,0 +1,75 @@
+name: Release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28" # must match `toolchain` in workspace.blood
+  # Release binaries must run on CPUs other than the runner's.
+  BLOOD_CPU: generic
+
+# This workflow only uploads unsigned archives as workflow artifacts.
+#
+# TODO, following auto-subs (.github/workflows/package.yml):
+#   macOS: import the Developer ID certificates into a temporary keychain,
+#     codesign bin/autonobg (hardened runtime), build a .pkg with pkgbuild, sign
+#     it with productsign, then `xcrun notarytool submit --wait` and `xcrun stapler staple`.
+#   Windows: sign autonobg.exe (and any installer) with signtool and a timestamp server.
+#   Linux: consider .deb and .rpm packages. The GUI also needs wgpu-native v29 at
+#     build and run time, which this workflow does not install, so these Linux
+#     binaries are CLI only.
+#   All: attach the archives and a SHA256SUMS.txt to the GitHub release for the tag
+#     (needs `contents: write`).
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, experimental: false }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, experimental: false }
+          - { name: macos-arm64, os: macos-15, experimental: false }
+          - { name: windows-x86_64, os: windows-latest, experimental: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - name: Build
+        shell: bash
+        run: |
+          blood pkg fetch
+          blood run tools.bundle_lua.main -- --check
+          blood build app.main --release -o dist/autonobg
+      - name: Package (macOS, Linux)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: ./scripts/package.sh --version "${TAG#v}"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: ./scripts/package.ps1 -Version ($env:TAG -replace '^v', '')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autonobg-${{ matrix.name }}
+          path: |
+            dist/autonobg-*.tar.gz
+            dist/autonobg-*.zip
+          if-no-files-found: error

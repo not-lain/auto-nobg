@@ -1,0 +1,177 @@
+/// The thread behind the Hub panel. It keeps its own worker, so that a search answers
+/// while a batch runs, and it is the one writer of the user registry.
+namespace gui.hub_worker
+
+/// Where the registries are.
+pub struct Paths {
+    resource_dir: str,
+    data_dir: str,
+    allow_fake: bool,
+}
+
+pub fn paths(setup: core.env.Setup) -> Paths {
+    Paths { resource_dir: setup.resource_dir.clone(), data_dir: setup.data_dir.clone(), allow_fake: setup.allow_fake }
+}
+
+/// The picker's list: the built-ins, then the user's.
+pub fn choices(manifest: core.models.Manifest, allow_fake: bool) -> Vec<gui.ModelChoice> {
+    let out: Vec<gui.ModelChoice> = []
+    for m in manifest.visible(allow_fake) {
+        // The test model's long name does not fit a segment.
+        let name = if m.loader == "fake" { "Fake" } else { m.name.clone() }
+        out.push(gui.ModelChoice { id: m.id.clone(), name, gated: m.gated, prompts: m.prompts, user: m.source == core.models.ModelSource.User, repo: m.hf_repo.clone() })
+    }
+    out
+}
+
+/// The list for the picker and what went wrong. A damaged user file leaves the built-ins;
+/// without those `gui.init` offers its own pair.
+pub fn load(paths: Paths) -> (Vec<gui.ModelChoice>, Option<str>) needs { std.sys.Fs } {
+    try {
+        let builtin = core.models.load_builtin(paths.resource_dir)?
+        try {
+            let user = core.models.load_user(paths.data_dir)?
+            (choices(core.models.merge(builtin, user), paths.allow_fake), .None)
+        } catch {
+            e => (choices(builtin, paths.allow_fake), .Some(e.message())),
+        }
+    } catch {
+        e => ([], .Some(e.message())),
+    }
+}
+
+priv fn report(events: std.sync.Channel<gui.Event>, move event: gui.Event) {
+    let _ = events.try_send(move event)
+}
+
+/// The failure event that answers `request`.
+pub fn failed(request: gui.Command, reason: str) -> Option<gui.Event> {
+    match request {
+        .Search { seq } => .Some(.SearchFailed { seq, reason: reason.clone() }),
+        .Inspect { repo } => .Some(.InspectFailed { repo: repo.clone(), reason: reason.clone() }),
+        _ => .None,
+    }
+}
+
+/// Saves and removals need no worker. Returns whether `request` was one.
+priv fn handle_local(request: gui.Command, paths: Option<Paths>, events: std.sync.Channel<gui.Event>) -> bool needs { std.sys.Fs } {
+    let (add, drop): (Option<core.models.HubResult>, str) = match request {
+        .SaveModel { model } => (.Some(model.clone()), ""),
+        .DeleteModel { id } => (.None, id.clone()),
+        _ => return false,
+    }
+    let .Some(at) = paths else {
+        report(events, .SaveFailed { reason: "cannot find the data folder" })
+        return true
+    }
+    try {
+        let builtin = core.models.load_builtin(at.resource_dir)?
+        let selected = ""
+        if add is .Some(found) {
+            // The confirm step already asked about an unchecked repo.
+            let model = core.models.addable(builtin, found, true)?
+            selected = model.id.clone()
+            let _ = core.models.add_user(at.data_dir, model)?
+        } else {
+            let _ = core.models.remove_user(builtin, at.data_dir, drop)?
+        }
+        let user = core.models.load_user(at.data_dir)?
+        report(events, .Models { models: choices(core.models.merge(builtin, user), at.allow_fake), selected })
+    } catch {
+        e => report(events, .SaveFailed { reason: e.message() }),
+    }
+    true
+}
+
+/// The newest search waiting behind `request`, so that old queries are never sent.
+/// Saves met on the way are done at once.
+priv fn latest(
+    move request: gui.Command,
+    requests: std.sync.Channel<gui.Command>,
+    paths: Option<Paths>,
+    events: std.sync.Channel<gui.Event>,
+) -> gui.Command needs { std.sys.Fs } {
+    let current = move request
+    while current is .Search { .. } {
+        match requests.try_recv() {
+            .Ok(next) => if !handle_local(next, paths, events) { current = next.clone() },
+            .Err(_) => break,
+        }
+    }
+    current
+}
+
+/// Answers one request. Returns false when the worker is gone.
+priv fn answer(mut worker: core.worker.WorkerClient, request: gui.Command, events: std.sync.Channel<gui.Event>) -> bool {
+    try {
+        match request {
+            .Search { seq, query, only_compatible } => {
+                let results = core.worker.search(mut worker, query, 20, only_compatible)?
+                report(events, .SearchDone { seq, results })
+            },
+            .Inspect { repo } => {
+                let model = core.worker.inspect(mut worker, repo)?
+                report(events, .Inspected { model })
+            },
+            _ => {},
+        }
+        true
+    } catch {
+        e => {
+            if failed(request, e.message()) is .Some(event) { report(events, event.clone()) }
+            e is .Remote { .. } || e is .BadReply { .. }
+        },
+    }
+}
+
+/// Serves the panel until the channel closes. The worker starts on the first search.
+pub fn serve(
+    launch: Result<core.worker.Launch, str>,
+    paths: Option<Paths>,
+    requests: std.sync.Channel<gui.Command>,
+    events: std.sync.Channel<gui.Event>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    loop {
+        let first = try { requests.recv()? } catch { std.sync.ChannelClosed => break }
+        if handle_local(first, paths, events) { continue }
+        let how: core.worker.Launch = match launch {
+            .Ok(l) => l.clone(),
+            .Err(why) => {
+                if failed(first, why) is .Some(event) { report(events, event.clone()) }
+                continue
+            },
+        }
+        let worker = try {
+            core.worker.start(how.clone())?
+        } catch {
+            e => {
+                if failed(first, e.message()) is .Some(event) { report(events, event.clone()) }
+                continue
+            },
+        }
+        let request = first.clone()
+        let open = true
+        loop {
+            let newest = latest(request.clone(), requests, paths, events)
+            if !answer(mut worker, newest, events) { break }
+            let waiting = true
+            while waiting {
+                try {
+                    let next = requests.recv()?
+                    if !handle_local(next, paths, events) {
+                        request = next.clone()
+                        waiting = false
+                    }
+                } catch {
+                    std.sync.ChannelClosed => {
+                        open = false
+                        waiting = false
+                    },
+                }
+            }
+            if !open { break }
+        }
+        core.worker.shutdown(move worker)
+        if !open { break }
+    }
+}

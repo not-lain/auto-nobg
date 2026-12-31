@@ -1,0 +1,303 @@
+/// The window's controls, drawn in the blood palette. `ui.kit` colours are fixed per
+/// theme, so these build on `ui.View` directly.
+namespace gui.widgets
+
+/// How loud a button is.
+@derive(Copy, Eq)
+pub enum Kind {
+    Primary,
+    Secondary,
+    Quiet,
+}
+
+pub fn text_style(mut v: ui.View<gui.Msg>, size: f32, face: u8, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(gui.theme.color(rgb)) })
+}
+
+pub fn label(mut v: ui.View<gui.Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = text_style(mut v, size, face, rgb)
+    v.text(key, text, st)
+}
+
+/// The small caps heading over a group.
+pub fn heading(mut v: ui.View<gui.Msg>, key: str, text: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font { letter_spacing: 1.4, ..ui.Font.sized(10.5, ui.FACE_BOLD) },
+        color: .Some(gui.theme.color(gui.theme.ASH)),
+    })
+    v.text(key, text, st)
+}
+
+/// Button labels sit at the top of their box unless the padding centres them.
+priv fn center_pad(h: f32) -> f32 { std.num.max((h - 18.0) / 2.0, 2.0) }
+
+/// A button. Disabled ones keep their place and take no input.
+pub fn button(mut v: ui.View<gui.Msg>, key: str, text: str, kind: Kind, enabled: bool, w: ui.Sizing, h: f32, move msg: gui.Msg) {
+    let clear = ui.Color.clear()
+    let bg = match kind {
+        .Primary => gui.theme.color(gui.theme.ARTERY),
+        .Secondary => gui.theme.color(gui.theme.CLOT),
+        .Quiet => clear,
+    }
+    let hover = match kind {
+        .Primary => gui.theme.color(0xd91a28),
+        .Secondary => gui.theme.color(gui.theme.SCAB),
+        .Quiet => gui.theme.color(gui.theme.SCAB),
+    }
+    let pressed = match kind {
+        .Primary => gui.theme.color(gui.theme.BLOOD),
+        .Secondary | .Quiet => gui.theme.color(0x3a1a1f),
+    }
+    let border = match kind {
+        .Primary => gui.theme.color(gui.theme.ARTERY),
+        .Secondary => gui.theme.color(0x4a1d23),
+        .Quiet => clear,
+    }
+    let ink = match kind {
+        .Primary | .Secondary => gui.theme.color(gui.theme.BONE),
+        .Quiet => gui.theme.color(gui.theme.ASH),
+    }
+    let font = ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+    if !enabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            font,
+            bg: .Some(if kind == .Quiet { clear } else { gui.theme.color(gui.theme.CLOT) }),
+            color: .Some(gui.theme.tint(gui.theme.ASH, 0.55)),
+            border_w: 1.0,
+            border: .Some(if kind == .Quiet { clear } else { gui.theme.color(gui.theme.SCAB) }),
+            radius: 8.0,
+            pad: ui.Insets.xy(if h < 30.0 { 6.0 } else { 14.0 }, center_pad(h)),
+        })
+        v.row(key, ui.Box { w, h: .Fixed { pt: h }, style: st, align: .Center, justify: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text_box("label", text, .Hug, .Hug, v.style(ui.Style { font, color: .Some(gui.theme.tint(gui.theme.ASH, 0.55)) }))
+        }
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font,
+        bg: .Some(bg),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(ink),
+        hover_color: .Some(gui.theme.color(gui.theme.BONE)),
+        border_w: 1.0,
+        border: .Some(border),
+        hover_border: .Some(gui.theme.color(if kind == .Primary { gui.theme.FLARE } else { gui.theme.ARTERY })),
+        pressed_border: .Some(gui.theme.color(gui.theme.FLARE)),
+        radius: 8.0,
+        pad: ui.Insets.xy(if h < 30.0 { 6.0 } else { 14.0 }, center_pad(h)),
+        focus_for: id,
+    })
+    v.button_box(key, text, w, .Fixed { pt: h }, st, move msg)
+}
+
+/// One of several choices in a single track. The chosen one is filled.
+pub fn segmented(mut v: ui.View<gui.Msg>, key: str, labels: [str], chosen: u64, enabled: bool, pick: |u64| -> gui.Msg) {
+    let track = v.style(ui.Style {
+        bg: .Some(gui.theme.color(gui.theme.VOID)),
+        border_w: 1.0,
+        border: .Some(gui.theme.color(gui.theme.SCAB)),
+        radius: 9.0,
+        pad: ui.Insets.all(2.0),
+    })
+    let count = labels.len().to_f32()
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: track }) { mut v =>
+        let cols: Vec<ui.GridTrack> = []
+        for _ in 0..labels.len() { cols.push(.Fr { n: 1.0 / count }) }
+        v.row("items", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+            for i in 0..labels.len() {
+                let on = i == chosen
+                let id = v.scope_id().child(labels[i])
+                let st = v.style(ui.Style {
+                    font: ui.Font.aligned(12.5, if on { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, .Center),
+                    bg: .Some(if on { gui.theme.color(gui.theme.BLOOD) } else { ui.Color.clear() }),
+                    hover_bg: .Some(if on { gui.theme.color(0x9c0505) } else { gui.theme.color(gui.theme.SCAB) }),
+                    color: .Some(gui.theme.color(if on { gui.theme.BONE } else { gui.theme.ASH })),
+                    border_w: 1.0,
+                    border: .Some(if on { gui.theme.color(gui.theme.ARTERY) } else { ui.Color.clear() }),
+                    pressed_border: .Some(gui.theme.color(gui.theme.FLARE)),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(0.0, 4.0),
+                    focus_for: id,
+                })
+                if enabled {
+                    v.button_box(labels[i], labels[i], .Fill, .Fixed { pt: 26.0 }, st, pick(i))
+                } else {
+                    v.col(labels[i], ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+                        v.describe(ui.DISABLED, "")
+                        v.label(labels[i])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A labelled switch. The whole row is the target.
+pub fn toggle(mut v: ui.View<gui.Msg>, key: str, text: str, on: bool, enabled: bool, move msg: gui.Msg) {
+    let row = v.style(ui.Style { radius: 6.0, opacity: if enabled { 1.0 } else { 0.5 } })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: row }) { mut v =>
+        if enabled {
+            let id = v.scope_id().child("hit")
+            let hit = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()),
+                hover_bg: .Some(gui.theme.tint(gui.theme.ARTERY, 0.08)),
+                border_w: 1.0,
+                border: .Some(ui.Color.clear()),
+                pressed_border: .Some(gui.theme.color(gui.theme.FLARE)),
+                radius: 6.0,
+                pad: ui.Insets.zero(),
+                focus_for: id,
+            })
+            v.button_box("hit", "", .Fill, .Fill, hit, move msg)
+            v.describe_label(text)
+        } else {
+            let _ = move msg
+        }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.decorative()
+            label(mut v, "text", text, 13.0, ui.FACE_REGULAR, gui.theme.BONE)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            let track = v.style(ui.Style {
+                corners: .Capsule,
+                bg: .Some(gui.theme.color(if on { gui.theme.ARTERY } else { gui.theme.SCAB })),
+                border_w: 1.0,
+                border: .Some(gui.theme.color(if on { gui.theme.FLARE } else { 0x4a1d23 })),
+                pad: ui.Insets.all(2.0),
+            })
+            v.row("track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, style: track, justify: if on { .End } else { .Start } }) { mut v =>
+                let thumb = v.style(ui.Style {
+                    corners: .Capsule,
+                    bg: .Some(gui.theme.color(if on { gui.theme.BONE } else { gui.theme.ASH })),
+                })
+                v.rect("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: thumb })
+            }
+        }
+    }
+}
+
+/// A small on/off choice.
+pub fn chip(mut v: ui.View<gui.Msg>, key: str, text: str, on: bool, enabled: bool, move msg: gui.Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center),
+        corners: .Capsule,
+        bg: .Some(if on { gui.theme.tint(gui.theme.ARTERY, 0.28) } else { ui.Color.clear() }),
+        hover_bg: .Some(gui.theme.tint(gui.theme.ARTERY, 0.16)),
+        color: .Some(gui.theme.color(if on { gui.theme.BONE } else { gui.theme.ASH })),
+        border_w: 1.0,
+        border: .Some(gui.theme.color(if on { gui.theme.ARTERY } else { 0x4a1d23 })),
+        pressed_border: .Some(gui.theme.color(gui.theme.FLARE)),
+        pad: ui.Insets.xy(10.0, 3.0),
+        opacity: if enabled { 1.0 } else { 0.5 },
+        focus_for: id,
+    })
+    let mark = if on { "✓ $text" } else { text.clone() }
+    if enabled {
+        v.button_box(key, mark, .Hug, .Fixed { pt: 22.0 }, st, move msg)
+    } else {
+        let _ = move msg
+        v.text_box(key, mark, .Hug, .Fixed { pt: 22.0 }, st)
+    }
+}
+
+/// A rounded tag.
+pub fn pill(mut v: ui.View<gui.Msg>, key: str, text: str, ink: u32, fill: u32, fill_alpha: f32) {
+    let st = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(gui.theme.tint(fill, fill_alpha)),
+        border_w: 1.0,
+        border: .Some(gui.theme.tint(fill, std.num.min(fill_alpha + 0.3, 1.0))),
+        pad: ui.Insets.xy(10.0, 3.0),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st, align: .Center }) { mut v =>
+        label(mut v, "text", text, 11.0, ui.FACE_SEMIBOLD, ink)
+    }
+}
+
+/// A bar filling from blood to artery.
+pub fn progress(mut v: ui.View<gui.Msg>, key: str, value: f64, h: f32) {
+    let t = std.num.min(std.num.max(value, 0.0), 1.0).to_f32()
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(gui.theme.color(gui.theme.SCAB)), clip_children: true })
+    let fill = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(gui.theme.color(gui.theme.ARTERY)),
+        gradient: .Some(ui.Gradient { from: gui.theme.color(gui.theme.BLOOD), to: gui.theme.color(gui.theme.ARTERY) }),
+        opacity: if t > 0.0 { 1.0 } else { 0.0 },
+    })
+    let cols: [ui.GridTrack; 2] = if t <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if t >= 1.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: t }, .Fr { n: 1.0 - t }]
+    }
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: track }, cols) { mut v =>
+        v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: fill })
+        v.spacer("rest", .Fill, .Fixed { pt: h })
+    }
+}
+
+/// A drag or arrow-key slider over `0..=max` in steps of `step`.
+pub fn slider(mut v: ui.View<gui.Msg>, key: str, name: str, value: u64, max: u64, step: u64, send: |u64| -> gui.Msg) {
+    let ratio = value.to_f32() / max.to_f32()
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let up = std.num.min(value + step, max)
+        let down = if value > step { value - step } else { 0 }
+        v.button_box("action", "", .Fill, .Fill, hit, send(up))
+        v.describe_label(name)
+        v.on_drag { ev =>
+            if ev.kind is .Cancel || !(ev.rect.w > 14.0) { return .None }
+            let r = std.num.min(std.num.max((ev.x - ev.rect.x - 7.0) / (ev.rect.w - 14.0), 0.0), 1.0)
+            let ticks = (r * (max / step).to_f32() + 0.5).to_u64()
+            let next = ticks * step
+            if next == value { .None } else { .Some(send(next)) }
+        }
+        v.on_key(.Left, ui.Mods {}, send(down))
+        v.on_key(.Right, ui.Mods {}, send(up))
+        v.col("visual", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.decorative()
+            progress(mut v, "track", ratio.to_f64(), 5.0)
+        }
+        let rest = 1.0 - ratio
+        let cols: [ui.GridTrack; 3] = [.Fr { n: ratio + 0.0001 }, .Fixed { pt: 14.0 }, .Fr { n: rest + 0.0001 }]
+        v.grid("thumbs", ui.Box { w: .Fill, h: .Fill, align: .Center }, cols) { mut v =>
+            v.decorative()
+            v.spacer("before", .Fill, .Fixed { pt: 14.0 })
+            let thumb = v.style(ui.Style {
+                corners: .Capsule,
+                bg: .Some(gui.theme.color(gui.theme.BONE)),
+                border_w: 2.0,
+                border: .Some(gui.theme.color(gui.theme.ARTERY)),
+                pressed_border: .Some(gui.theme.color(gui.theme.FLARE)),
+                focus_for: owner,
+            })
+            v.col("thumb", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: thumb }) { mut _v => }
+            v.spacer("after", .Fill, .Fixed { pt: 14.0 })
+        }
+    }
+}
+
+/// A single-line text input.
+pub fn input(mut v: ui.View<gui.Msg>, key: str, name: str, value: str, send: |move str| -> gui.Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        bg: .Some(gui.theme.color(gui.theme.VOID)),
+        color: .Some(gui.theme.color(gui.theme.BONE)),
+        caret_ink: .Some(gui.theme.color(gui.theme.FLARE)),
+        border_w: 1.0,
+        border: .Some(gui.theme.color(gui.theme.SCAB)),
+        hover_border: .Some(gui.theme.color(0x4a1d23)),
+        pressed_border: .Some(gui.theme.color(gui.theme.FLARE)),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+        focus_for: id,
+    })
+    v.field(key, name, value, ui.FieldSpec { style: st, h: .Fixed { pt: 32.0 } }) { move text => send(move text) }
+}

@@ -1,0 +1,64 @@
+namespace core.autostart
+
+priv fn lines(steps: Vec<Step>) -> str {
+    let out: Vec<str> = []
+    for step in steps { out.push(describe(step)) }
+    std.text.join(out, "\n")
+}
+
+test "windows registers a quoted command under the Run key" {
+    assert windows_command(r"C:\Program Files\AutoNobg\autonobg.exe") == r#""C:\Program Files\AutoNobg\autonobg.exe" --resolve-watcher"#
+    assert lines(install_steps(.Windows, Places {}, r"C:\a b\autonobg.exe")) == r#"run: reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v AutoNobgWatcher /t REG_SZ /d '"C:\a b\autonobg.exe" --resolve-watcher' /f"#
+}
+
+test "windows uninstall deletes the value only when it is there" {
+    let text = lines(uninstall_steps(.Windows, Places {}))
+    assert text.starts_with(r"run: reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v AutoNobgWatcher /f")
+    assert text.contains(r"only if this succeeds: reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v AutoNobgWatcher")
+}
+
+test "macOS writes a LaunchAgent and reloads it" {
+    let at = Places { home: "/Users/a", uid: "501" }
+    let text = lines(install_steps(.MacOs, at, "/Apps/A & B/autonobg"))
+    assert text.starts_with("write /Users/a/Library/LaunchAgents/com.autonobg.watcher.plist:")
+    assert text.contains("<string>/Apps/A &amp; B/autonobg</string>\n    <string>--resolve-watcher</string>")
+    assert text.contains("run: launchctl bootout gui/501/com.autonobg.watcher\n  only if this succeeds: launchctl print gui/501/com.autonobg.watcher")
+    assert text.ends_with("run: launchctl bootstrap gui/501 /Users/a/Library/LaunchAgents/com.autonobg.watcher.plist")
+}
+
+test "linux writes an autostart entry, under XDG_CONFIG_HOME when set" {
+    let plain = lines(install_steps(.Linux, Places { home: "/home/a" }, "/opt/x/autonobg"))
+    assert plain.starts_with("write /home/a/.config/autostart/autonobg-watcher.desktop:")
+    assert plain.contains("Exec=\"/opt/x/autonobg\" --resolve-watcher\n")
+    let moved = lines(uninstall_steps(.Linux, Places { home: "/home/a", config_home: "/cfg" }))
+    assert moved == "delete /cfg/autostart/autonobg-watcher.desktop, if present"
+}
+
+test "Exec escapes what the desktop entry format reads" {
+    assert desktop_entry("/a$$b/50%/q\"q").contains("Exec=\"/a\\\\$$b/50%%/q\\\\\"q\" --resolve-watcher")
+}
+
+@tag("process")
+test "applying writes and deletes files, repeatably" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        let at = Places { home: "/h" }
+        let path = "/h/.config/autostart/autonobg-watcher.desktop"
+        apply(install_steps(.Linux, at, "/x"))?
+        apply(install_steps(.Linux, at, "/x"))?
+        assert std.sys.Fs.read_text(path)? == desktop_entry("/x")
+        apply(uninstall_steps(.Linux, at))?
+        apply(uninstall_steps(.Linux, at))?
+        assert !std.sys.Fs.exists(path)?
+    }
+    }
+}
+
+@tag("process")
+test "the quoted Run value reaches a child process as one argument" {
+    provide { std.sys.Host } {
+        let value = windows_command(r"C:\Program Files\AutoNobg\autonobg.exe")
+        let got = output_of(["python", "-c", "import sys; sys.stdout.write(sys.argv[1])", value.clone()])?
+        assert got == value
+    }
+}

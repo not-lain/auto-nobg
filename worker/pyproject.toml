@@ -1,0 +1,68 @@
+[project]
+name = "auto-nobg-worker"
+version = "0.1.0"
+description = "Python worker for auto-nobg: local AI background removal over JSON-RPC"
+requires-python = ">=3.10"
+dependencies = [
+    "nobg>=0.3.2",
+    "numpy",
+    # 2.x for httpx2, which its network errors come from.
+    "huggingface-hub>=2",
+    # loadimg (used by nobg) imports it without declaring it.
+    "requests",
+]
+
+# torch is deliberately only in the extras: the app picks the build per machine.
+[project.optional-dependencies]
+cpu = ["torch>=2.11.0", "torchvision>=0.26.0"]
+cu130 = ["torch>=2.11.0", "torchvision>=0.26.0"]
+
+[dependency-groups]
+dev = ["pytest", "ruff", "pyright"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/auto_nobg_worker"]
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cu130" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cu130", extra = "cu130" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cu130", extra = "cu130" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RUF"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: needs real model weights (deselect with -m \"not slow\")"]

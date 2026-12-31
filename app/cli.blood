@@ -1,0 +1,349 @@
+/// The `autonobg` command shells: each calls `core.session` and prints what comes back.
+namespace app.cli
+
+/// Which timeline clips `resolve` processes.
+pub fn target(args: ResolveArgs) -> core.resolve_flow.Target fails { core.session.Error } {
+    let .Some(list) = args.items else { return if args.all { .All } else { .Playhead } }
+    if args.all { fail usage("give --items or --all, not both") }
+    let ids: Vec<str> = []
+    for part in list.split(",") {
+        let id = part.trim().clone()
+        if id.is_empty() { fail usage("--items takes item ids separated by commas, got '$list'") }
+        ids.push(id)
+    }
+    .Items { ids }
+}
+
+/// The processing options of `run`, as the shared validator takes them.
+pub fn run_options(args: RunArgs) -> core.job.Options {
+    core.job.Options {
+        model_id: args.model.clone(),
+        prompt: args.prompt.clone(),
+        device: .Some(args.device.clone()),
+        batch_size: .Some(args.batch),
+        half: !args.no_half,
+        refine_foreground: args.refine,
+        temporal_smooth: args.smooth,
+        formats: .Some([args.format.clone()]),
+        out_dir: args.out.clone(),
+    }
+}
+
+/// The processing options of `resolve`, in the shape `run_options` takes.
+pub fn processing(args: ResolveArgs) -> RunArgs {
+    RunArgs {
+        inputs: [],
+        out: args.out.clone(),
+        model: args.model.clone(),
+        prompt: args.prompt.clone(),
+        format: args.format.clone(),
+        device: args.device.clone(),
+        batch: args.batch,
+        no_half: args.no_half,
+        refine: args.refine,
+        smooth: args.smooth,
+        recursive: false,
+        skip_existing: false,
+        fail_fast: false,
+        report: .None,
+    }
+}
+
+/// How a command ended short of success. `Usage` exits 2, `Runtime` exits 1.
+pub enum Failure {
+    Usage { message: str },
+    Runtime { message: str },
+}
+
+/// The message of either kind of failure.
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .Usage { message } | .Runtime { message } => message.clone(),
+    }
+}
+
+priv fn failure(e: core.session.Error) -> Failure {
+    if e.usage() { .Usage { message: e.message() } } else { .Runtime { message: e.message() } }
+}
+
+priv fn usage(reason: str) -> core.session.Error {
+    .Usage { reason: reason.clone() }
+}
+
+priv fn broken(reason: str) -> core.session.Error {
+    .Setup { reason: reason.clone() }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn starting() needs { std.sys.Stdio } {
+    say("starting the worker (the first start installs Python packages)")
+}
+
+priv fn emit(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$line\n")
+    // A closed stdout leaves nobody to tell.
+    let _ = try std.sys.Stdio.write_out(bytes.view_of())
+}
+
+priv fn print_run_event(event: core.session.Event) -> bool needs { std.sys.Stdio } {
+    match event {
+        .StartingWorker => starting(),
+        .Rendering { .. } => {},
+        .Item { tick } => {
+            if batch_line(tick) is .Some(line) { say(line) }
+            if tick.event is .Finished { report } {
+                if report.error is .Some(message) { say(error_line(message, report.input)) }
+            }
+        },
+    }
+    false
+}
+
+/// `resolve` prints each job's own lines, and its failures at the end.
+priv fn print_resolve_event(event: core.session.Event) -> bool needs { std.sys.Stdio } {
+    match event {
+        .StartingWorker => starting(),
+        .Rendering { .. } => {},
+        .Item { tick } => if tick.event is .Status { status } { say(status_line(status)) },
+    }
+    false
+}
+
+priv fn write_report(path: str, report: core.batch.Report) needs { std.sys.Fs } fails { core.session.Error } {
+    try {
+        std.sys.Fs.make_dir_all(core.parent(path) ?? ".")?
+        let text = std.json.format_pretty(std.json.encode(report))?
+        let bytes = std.bytes.of_str("$text\n")
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind } => fail broken("cannot write the report $path: $kind"),
+        std.json.Bad { .. } => fail broken("cannot encode the report"),
+    }
+}
+
+priv fn run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    if args.inputs.is_empty() { fail usage("run needs at least one input") }
+    if args.out.is_none() { fail usage("run needs -o DIR") }
+    let session = core.session.Session.open()?
+    let opts = session.options(run_options(args))?
+    let request = core.session.BatchRequest { inputs: args.inputs.clone(), recursive: args.recursive, skip_existing: args.skip_existing, fail_fast: args.fail_fast }
+    let report = session.batch(request, move opts, { e => print_run_event(e) })?
+    if args.report is .Some(path) { write_report(core.session.absolute(path)?, report)? }
+    emit(run_summary(report))
+    report.exit_code()
+}
+
+priv fn pulled(session: core.session.Session, id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    starting()
+    let done = session.pull(id, { event =>
+        match event {
+            .Progress { progress } => say(progress_line(progress)),
+            .Log { level, message } => say("$level: $message"),
+            .Done { .. } => {},
+        }
+        false
+    })?
+    std.json.encode(done)
+}
+
+@derive(std.Json)
+priv struct SearchOutput {
+    query: str,
+    results: Vec<core.models.HubResult>,
+}
+
+priv fn search(query: str, limit: u64, all: bool, json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    let session = core.session.Session.open()?
+    starting()
+    let results = session.search(query, limit, all)?
+    if json {
+        emit(std.json.encode(SearchOutput { query: query.clone(), results }))
+    } else {
+        emit(search_table(results))
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct AddSummary {
+    id: str,
+    added: bool,
+    size_bytes: Option<u64>,
+    license: str,
+    gated: bool,
+    prompts: bool,
+    compat: core.models.Compat,
+    downloaded: bool,
+}
+
+priv fn add(text: str, pull: bool, force: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    let session = core.session.Session.open()?
+    starting()
+    let found = session.add(text, force)?
+    let model = found.model
+    let license = if model.license.is_empty() { "not stated" } else { model.license.clone() }
+    let verb = if found.added { "added" } else { "already added:" }
+    say("$verb ${model.id} (${size_text(found.size_bytes)}, license ${license})")
+    if pull { let _ = pulled(session, model.id)? }
+    emit(std.json.encode(AddSummary {
+        id: model.id.clone(),
+        added: found.added,
+        size_bytes: found.size_bytes,
+        license: model.license.clone(),
+        gated: model.gated,
+        prompts: model.prompts,
+        compat: model.compat,
+        downloaded: pull,
+    }))
+    0
+}
+
+@derive(std.Json)
+priv struct RemovedSummary {
+    removed: str,
+}
+
+priv fn info(session: core.session.Session, text: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    let model = session.model(text)?
+    // Not in either registry, so the Hub is the only one who knows.
+    if model.source == core.models.ModelSource.Hub {
+        starting()
+        emit(std.json.encode(session.inspect(model.hf_repo)?))
+    } else {
+        emit(std.json.encode(model))
+    }
+    0
+}
+
+priv fn models(command: ModelsCommand) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    match command {
+        .List => emit(model_list(core.session.Session.open()?.list_models()?)),
+        .Pull { id } => {
+            let session = core.session.Session.open()?
+            emit(pulled(session, id)?)
+        },
+        .Search { query, limit, all, json } => return search((query ?? "").clone(), limit, all, json)?,
+        .Add { repo, pull, force } => return add(repo, pull, force)?,
+        .Remove { id } => emit(std.json.encode(RemovedSummary { removed: core.session.Session.open()?.remove_model(id)? })),
+        .Info { id } => return info(core.session.Session.open()?, id)?,
+    }
+    0
+}
+
+priv fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    starting()
+    let found = core.env.diagnose()
+    emit(std.json.encode(found))
+    if found.healthy() { 0 } else { 1 }
+}
+
+/// Processes timeline clips once, without a window.
+priv fn resolve(command: ResolveArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    let wanted = target(command)?
+    let session = core.session.Session.open()?
+    let opts = session.options(run_options(processing(command)))?
+    let done = session.resolve_run(wanted, move opts, { e => print_resolve_event(e) })?
+    for message in done.failed { say(error_line(message, "")) }
+    emit(std.json.encode(done))
+    let failed = !done.failed.is_empty()
+    for p in done.placed {
+        if !p.ok { failed = true }
+    }
+    if failed { 1 } else { 0 }
+}
+
+/// Registers or removes the login watcher, or prints the steps of doing so.
+priv fn watcher_registration(install: bool, dry_run: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    let os = std.os.target()
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { kind } => fail broken("cannot locate this executable: $kind"),
+    }
+    try {
+        let places = core.autostart.places(os)?
+        let steps = if install { core.autostart.install_steps(os, places, exe) } else { core.autostart.uninstall_steps(os, places) }
+        if dry_run {
+            for step in steps { emit(core.autostart.describe(step)) }
+        } else {
+            core.autostart.apply(steps)?
+        }
+    } catch {
+        core.autostart.AutostartError { reason } => fail broken(reason),
+    }
+}
+
+@derive(std.Json)
+priv struct WatcherSummary {
+    watcher: str,
+}
+
+priv fn set_watcher(install: bool, args: WatcherArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    watcher_registration(install, args.dry_run)?
+    if !args.dry_run { emit(std.json.encode(WatcherSummary { watcher: if install { "installed" } else { "uninstalled" } })) }
+    0
+}
+
+@derive(std.Json)
+priv struct ScriptSummary {
+    path: str,
+    watcher: str,
+}
+
+priv fn install(args: ScriptArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.session.Error } {
+    let session = core.session.Session.open()?
+    let path = try { core.install.install_resolve_script(session.setup.resource_dir)? } catch {
+        e => fail broken(e.message()),
+    }
+    if !args.no_watcher { watcher_registration(true, false)? }
+    emit(std.json.encode(ScriptSummary { path, watcher: if args.no_watcher { "skipped" } else { "installed" } }))
+    0
+}
+
+/// What `open` queues: folders and globs expanded. An argument that names nothing is
+/// queued as it is, so the window shows what is wrong with it.
+priv fn queued(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { core.session.Error } {
+    let paths: Vec<str> = []
+    for arg in args { paths.push(core.session.absolute(arg)?) }
+    let out: Vec<str> = []
+    for found in core.batch.expand(paths, false, "") {
+        match found {
+            .Input { path } | .Missing { path, .. } => out.push(path.clone()),
+        }
+    }
+    out
+}
+
+priv fn route(command: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } fails { core.session.Error } {
+    match command {
+        .Open { inputs } => gui.run(gui.Options { inputs: queued(inputs)? }),
+        .Run(args) => run(args)?,
+        .Models(sub) => models(sub)?,
+        .Doctor => doctor(),
+        .Resolve(args) => resolve(args)?,
+        .InstallResolveScript(args) => install(args)?,
+        .InstallWatcher(args) => set_watcher(true, args)?,
+        .UninstallWatcher(args) => set_watcher(false, args)?,
+        .Mcp => mcpsrv.serve(),
+    }
+}
+
+/// Runs a parsed command and returns its exit code.
+pub fn dispatch(command: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } fails { Failure } {
+    try { route(command)? } catch {
+        e => fail failure(e),
+    }
+}
+
+/// Watches Fusion.prefs and runs `autonobg --resolve` when the menu entry is clicked.
+pub fn watcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    try {
+        let exe = std.sys.Process.self_path()?
+        core.launcher.watch(core.env.data_dir()?, exe, ["--resolve"])?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure.Runtime { message: "$path: $kind" },
+        core.env.SetupError { reason } => fail Failure.Runtime { message: reason },
+    }
+}

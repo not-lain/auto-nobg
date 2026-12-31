@@ -1,0 +1,190 @@
+/// Takes one input from queued to done: probe, plan, run through the worker.
+namespace core.pipeline
+
+/// The ffmpeg binaries to use.
+pub struct Tools {
+    ffmpeg: str,
+    ffprobe: str,
+}
+
+/// One input to process. `range` limits it to some source frames.
+pub struct Input {
+    job_id: str,
+    path: str,
+    stem: str,
+    range: Option<core.frames.SourceRange>,
+}
+
+/// What the caller is told while a job runs.
+pub enum Status {
+    State { job_id: str, state: core.job.JobState },
+    Progress { progress: core.rpc.Progress },
+    Log { level: str, message: str },
+}
+
+/// A written file and its kind.
+pub struct Written {
+    kind: core.ffmpeg.OutputKind,
+    path: str,
+}
+
+/// A finished job.
+pub struct Finished {
+    job_id: str,
+    input: str,
+    outputs: Vec<Written>,
+    frames: u64,
+    is_image: bool,
+    elapsed_s: f64,
+    fps: f64,
+}
+
+/// What ended a job.
+pub enum JobCause {
+    Probe { error: core.media.ProbeError },
+    Io { path: str, reason: str },
+    Worker { error: core.worker.WorkerError },
+    /// An answer, or an order of events, that cannot be right.
+    BadResult { reason: str },
+}
+
+pub fn JobCause.message(c: JobCause) -> str {
+    match c {
+        .Probe { error } => error.message(),
+        .Io { path, reason } => "$path: $reason",
+        .Worker { error } => error.message(),
+        .BadResult { reason } => reason.clone(),
+    }
+}
+
+/// A job that ended `Failed` or `Cancelled`.
+pub struct JobError {
+    job_id: str,
+    state: core.job.JobState,
+    cause: JobCause,
+}
+
+pub fn JobError.message(e: JobError) -> str {
+    e.cause.message()
+}
+
+/// The worker's error kind, when the worker answered.
+pub fn JobError.kind(e: JobError) -> Option<core.rpc.ErrorKind> {
+    match e.cause {
+        .Worker { error } => error.kind(),
+        _ => .None,
+    }
+}
+
+/// The worker process has to be replaced before the next job.
+pub fn JobError.worker_gone(e: JobError) -> bool {
+    match e.cause {
+        .Worker { error } => error.worker_gone(),
+        _ => false,
+    }
+}
+
+/// The `job.run` result.
+@derive(Copy, std.Json)
+pub struct RunResult {
+    frames: u64,
+    elapsed_s: f64,
+    fps: f64,
+}
+
+/// Moves the job along the lifecycle table and tells the caller.
+priv fn advance(mut state: core.job.JobState, job_id: str, event: core.job.JobEvent, on_status: Status -> bool) fails { core.job.BadTransition } {
+    match core.job.step(state, event) {
+        .Ok(next) => {
+            state = next
+            let _ = on_status(.State { job_id: job_id.clone(), state: next })
+        },
+        .Err(bad) => fail bad,
+    }
+}
+
+/// Probes, plans and runs, moving `state` as it goes.
+priv fn drive_job(
+    mut worker: core.worker.WorkerClient,
+    mut state: core.job.JobState,
+    tools: Tools,
+    opts: core.job.JobOptions,
+    input: Input,
+    on_status: Status -> bool,
+) -> Finished needs { std.sys.Process } fails { JobCause } {
+    let info = try {
+        advance(mut state, input.job_id, .ProbeStarted, on_status)?
+        core.media.probe(tools.ffprobe, input.path)?
+    } catch {
+        core.job.BadTransition { state: at, event } => fail JobCause.BadResult { reason: core.job.BadTransition { state: at, event }.message() },
+        core.media.ProbeError { path, reason } => fail JobCause.Probe { error: .{ path: path.clone(), reason: reason.clone() } },
+    }
+    let params = core.job.plan(input.job_id, input.path, input.stem, info, input.range, opts, tools.ffmpeg)
+    // The paths as files on disk, not as the patterns ffmpeg is given.
+    let outputs: Vec<Written> = []
+    for kind in opts.formats {
+        outputs.push(.{ kind, path: core.ffmpeg.output_path(opts.out_dir, input.stem, kind, info.is_image) })
+    }
+    let json = try {
+        advance(mut state, input.job_id, .RunStarted, on_status)?
+        core.worker.run_job(mut worker, params, { event =>
+            match event {
+                .Progress { progress } => on_status(.Progress { progress: progress.clone() }),
+                .Log { level, message } => {
+                    let _ = on_status(.Log { level: level.clone(), message: message.clone() })
+                    false
+                },
+                .Done { .. } => false,
+            }
+        })?
+    } catch {
+        core.job.BadTransition { state: at, event } => fail JobCause.BadResult { reason: core.job.BadTransition { state: at, event }.message() },
+        core.worker.WorkerError.Spawn { reason } => fail JobCause.Worker { error: .Spawn { reason: reason.clone() } },
+        core.worker.WorkerError.Exited { stderr } => fail JobCause.Worker { error: .Exited { stderr: stderr.clone() } },
+        core.worker.WorkerError.Stalled { seconds, stderr } => fail JobCause.Worker { error: .Stalled { seconds, stderr: stderr.clone() } },
+        core.worker.WorkerError.Remote { error } => fail JobCause.Worker { error: .Remote { error: error.clone() } },
+        core.worker.WorkerError.BadReply { method } => fail JobCause.Worker { error: .BadReply { method: method.clone() } },
+    }
+    let result: RunResult = try {
+        std.json.decode<RunResult>(json)?
+    } catch {
+        std.json.Bad { .. } => fail JobCause.BadResult { reason: "the worker sent an unreadable result" },
+    }
+    try { advance(mut state, input.job_id, .Succeeded, on_status)? } catch {
+        core.job.BadTransition { state: at, event } => fail JobCause.BadResult { reason: core.job.BadTransition { state: at, event }.message() },
+    }
+    Finished {
+        job_id: input.job_id.clone(),
+        input: input.path.clone(),
+        outputs,
+        frames: result.frames,
+        is_image: info.is_image,
+        elapsed_s: result.elapsed_s,
+        fps: result.fps,
+    }
+}
+
+/// Runs one job to its end.
+pub fn run(
+    mut worker: core.worker.WorkerClient,
+    tools: Tools,
+    opts: core.job.JobOptions,
+    input: Input,
+    on_status: Status -> bool,
+) -> Finished needs { std.sys.Process } fails { JobError } {
+    let state: core.job.JobState = .Queued
+    match move try drive_job(mut worker, mut state, tools, opts, input, on_status) {
+        .Ok(finished) => finished,
+        .Err(cause) => {
+            let cancelled = match cause {
+                .Worker { error } => error.kind() == .Some(.Cancelled),
+                _ => false,
+            }
+            let event: core.job.JobEvent = if cancelled { .CancelRequested } else { .Errored }
+            // The cause already says what went wrong, so a job already ended stays as it is.
+            let moved = try advance(mut state, input.job_id, event, on_status)
+            if moved is .Err(_) { state = .Failed }
+            fail JobError { job_id: input.job_id.clone(), state, cause }
+        },
+    }
+}

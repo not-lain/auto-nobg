@@ -1,0 +1,2 @@
+/// The desktop window of auto-nobg: a queue of clips, the cutout settings and the run bar.
+namespace gui

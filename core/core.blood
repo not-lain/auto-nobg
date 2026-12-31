@@ -1,0 +1,22 @@
+namespace core
+
+/// The app's reverse-DNS id: names the data dir and the Resolve mailbox dir.
+pub const APP_ID: str = "com.autonobg"
+
+// std.path.join, parent and file_name split on '/' only, even on Windows. These
+// follow the host's rules.
+
+pub fn join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// The folder holding `path`, `.None` for a root or a bare name.
+pub fn parent(path: str) -> Option<str> {
+    let p = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if p.is_empty() || p == path { .None } else { .Some(p) }
+}
+
+/// The last component of `path`, or all of it when there is none.
+pub fn file_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+}
