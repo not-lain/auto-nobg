@@ -1,0 +1,29 @@
+# Blood
+.blood/
+*.exe
+/dist/
+/out/
+
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# test artifacts
+/tmp/
+worker/tests/_out/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.claude/settings.local.json
+
+# tool artifacts
+.playwright-mcp/
+site/dist/

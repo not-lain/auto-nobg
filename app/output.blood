@@ -1,0 +1,178 @@
+/// Everything `autonobg` prints, as pure functions.
+namespace app.cli
+
+@derive(std.Json)
+priv struct ErrorLine {
+    error: str,
+    @std.Json(omit_empty)
+    input: str = "",
+}
+
+/// The `{"error":...}` line for stderr.
+pub fn error_line(message: str, input: str) -> str {
+    std.json.encode(ErrorLine { error: message.clone(), input: input.clone() })
+}
+
+/// The `{"error":...}` line for a refused command line. `.None` for help and version,
+/// which are not errors.
+pub fn refusal_line(u: cli.Usage) -> Option<str> {
+    if u.code == 0 { return .None }
+    .Some(error_line(u.message.trim(), ""))
+}
+
+priv fn one_decimal(x: f64) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn progress_line(p: core.rpc.Progress) -> str {
+    "${p.job_id} ${progress_detail(p)}"
+}
+
+priv fn progress_detail(p: core.rpc.Progress) -> str {
+    let total = if p.total is .Some(t) { "/$t" } else { "" }
+    let rate = if p.fps is .Some(f) { " ${one_decimal(f)} fps" } else { "" }
+    "${p.phase.name()} ${p.done}$total$rate"
+}
+
+priv fn state_name(state: core.job.JobState) -> str {
+    match state {
+        .Queued => "queued",
+        .Probing => "probing",
+        .Running => "running",
+        .Done => "done",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// One stderr line per update.
+pub fn status_line(status: core.pipeline.Status) -> str {
+    match status {
+        .State { job_id, state } => "$job_id ${state_name(state)}",
+        .Progress { progress } => progress_line(progress),
+        .Log { level, message } => "$level: $message",
+    }
+}
+
+/// A batch's stderr line, `[i/n] name what`. `.None` for an event another line covers.
+pub fn batch_line(tick: core.batch.Tick) -> Option<str> {
+    let what: str = match tick.event {
+        .Status { status } => match status {
+            // `Finished` says these, with the reason.
+            .State { state } => if state == core.job.JobState.Failed || state == core.job.JobState.Cancelled { return .None } else { state_name(state) },
+            .Progress { progress } => progress_detail(progress),
+            .Log { level, message } => "$level: $message",
+        },
+        .Finished { report } => match report.status {
+            // The job's own state lines already said so.
+            .Done => return .None,
+            .Skipped => "skipped, outputs exist",
+            .Failed => "failed: ${report.error ?? ""}",
+            .Cancelled => "cancelled",
+            .NotRun => "not run",
+        },
+    }
+    .Some("[${tick.index + 1}/${tick.count}] ${core.file_name(tick.input)} $what")
+}
+
+@derive(std.Json)
+priv struct JobSummary {
+    input: str,
+    outputs: Vec<str>,
+    frames: u64,
+    elapsed_s: f64,
+    fps: f64,
+}
+
+@derive(std.Json)
+priv struct RunSummary {
+    results: Vec<JobSummary>,
+    skipped: u64,
+    failed: u64,
+}
+
+/// The stdout line of `run`: the inputs processed now, and how many were not.
+pub fn run_summary(report: core.batch.Report) -> str {
+    let results: Vec<JobSummary> = []
+    for r in report.results {
+        if r.status != core.batch.ItemStatus.Done { continue }
+        let outputs: Vec<str> = []
+        for o in r.outputs { outputs.push(o.path.clone()) }
+        results.push(.{ input: r.input.clone(), outputs, frames: r.frames, elapsed_s: r.elapsed_s, fps: r.fps })
+    }
+    std.json.encode(RunSummary { results, skipped: report.skipped, failed: report.failed })
+}
+
+@derive(std.Json)
+priv struct ModelRow {
+    id: str,
+    name: str,
+    source: core.models.ModelSource,
+    gated: bool,
+    prompts: bool,
+    params: str,
+    license: str,
+    description: str,
+}
+
+@derive(std.Json)
+priv struct ModelList {
+    @std.Json(rename: "default")
+    default_id: str,
+    models: Vec<ModelRow>,
+}
+
+/// The `models list` output.
+pub fn model_list(listing: core.session.ModelListing) -> str {
+    let rows: Vec<ModelRow> = []
+    for listed in listing.models {
+        let x = listed.model
+        rows.push(.{
+            id: x.id.clone(),
+            name: x.name.clone(),
+            source: x.source,
+            gated: x.gated,
+            prompts: x.prompts,
+            params: x.params.clone(),
+            license: x.license.clone(),
+            description: x.description.clone(),
+        })
+    }
+    std.json.encode(ModelList { default_id: listing.default_id.clone(), models: rows })
+}
+
+priv fn cell(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// The `models search` table.
+pub fn search_table(results: Vec<core.models.HubResult>) -> str {
+    let rows: Vec<Vec<str>> = [["REPO", "COMPAT", "DOWNLOADS", "LIKES", "GATED", "PROMPTS", "REASON"]]
+    for r in results {
+        rows.push([r.repo.clone(), r.compat.name(), "${r.downloads}", "${r.likes}", if r.gated { "yes" } else { "no" }, if r.prompts { "yes" } else { "no" }, (r.reason ?? "").clone()])
+    }
+    let widths: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    for row in rows {
+        for i in 0..widths.len() { widths[i] = std.num.max(widths[i], row[i].len()) }
+    }
+    let lines: Vec<str> = []
+    for row in rows {
+        let line = ""
+        for i in 0..widths.len() {
+            line.push(cell(row[i], widths[i]))
+            line.push("  ")
+        }
+        lines.push(line.trim().clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `885.0 MB`, or `unknown size`.
+pub fn size_text(bytes: Option<u64>) -> str {
+    let .Some(b) = bytes else { return "unknown size" }
+    if b >= 1_000_000_000 { return "${b / 1_000_000_000}.${b / 100_000_000 % 10} GB" }
+    "${b / 1_000_000}.${b / 100_000 % 10} MB"
+}

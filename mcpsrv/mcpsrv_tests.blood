@@ -1,0 +1,42 @@
+namespace mcpsrv
+
+priv fn server() -> mcp.Session fails { mcp.Error } {
+    let session = mcp.Session.new(mcp.Session.Config.new("autonobg", "test"), mcpsrv.catalog.build()?)?
+    let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#).view_of())
+    let _ = session.take_outbound()
+    session
+}
+
+priv fn replies(mut session: mcp.Session) -> str fails { std.Malformed } {
+    let out = ""
+    for frame in session.take_outbound() { out.push(std.text.from_utf8_slice(frame.bytes.view_of())?) }
+    out
+}
+
+priv fn prompt_reply(params: str) -> str fails { mcp.Error, std.Malformed } {
+    let session = server()?
+    let message = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":$params}"
+    if session.feed(std.bytes.of_str(message).view_of()) is .Some(.GetPrompt(request)) { get_prompt(mut session, request) }
+    replies(mut session)?
+}
+
+test "the server lists its tools and resources" {
+    let session = server()?
+    let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).view_of())
+    let tools = replies(mut session)?
+    for name in ["list_models", "pull_model", "search_models", "inspect_model", "add_model", "remove_background", "probe_media", "resolve_timeline", "resolve_process_selection", "doctor"] {
+        assert tools.contains("\"name\":\"$name\"")
+    }
+    let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#).view_of())
+    let resources = replies(mut session)?
+    assert resources.contains("autonobg://models.json") && resources.contains("autonobg://docs/protocol.md")
+}
+
+test "cut_out_subject names the tool, the model and the subject" {
+    let reply = prompt_reply(r#"{"name":"cut_out_subject","arguments":{"path":"C:/a.mp4","subject":"the dog"}}"#)?
+    assert reply.contains("remove_background") && reply.contains("sam3") && reply.contains("the dog")
+}
+
+test "cut_out_subject without a subject is an invalid-params error" {
+    assert prompt_reply(r#"{"name":"cut_out_subject","arguments":{"path":"a"}}"#)?.contains("-32602")
+}

@@ -1,0 +1,47 @@
+/// The `autonobg` binary.
+namespace app
+
+priv fn report(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(app.cli.error_line(message, ""))
+    code
+}
+
+/// Parses and runs one command line. Help and version are printed by `cli`.
+priv fn run_argv(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } fails { app.cli.Failure } {
+    let command: app.cli.Command = try {
+        cli.parse<app.cli.Command>(argv)?
+    } catch {
+        u => {
+            let .Some(line) = app.cli.refusal_line(u) else { return cli.report(u) }
+            std.sys.Stdio.eprintln(line)
+            return 2
+        },
+    }
+    app.cli.dispatch(command)?
+}
+
+/// No arguments opens the window. `--resolve-watcher` and `--resolve` are what the
+/// login item and the Resolve menu run, and are not in the command list.
+priv fn entry() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    let args = std.os.args()
+    try {
+        if args.is_empty() {
+            gui.run(gui.Options {})
+        } else if args[0] == "--resolve-watcher" {
+            app.cli.watcher()?
+        } else if args[0] == "--resolve" {
+            gui.run(gui.Options { resolve: true })
+        } else {
+            run_argv(args.clone())?
+        }
+    } catch {
+        app.cli.Failure.Usage { message } => report(message, 2),
+        app.cli.Failure.Runtime { message } => report(message, 1),
+    }
+}
+
+pub fn main() -> u8 {
+    let code: u8 = 0
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } { code = entry() }
+    code
+}

@@ -1,0 +1,56 @@
+namespace core.launcher
+
+test "last assignment wins and keys start a word" {
+    let text = "Ack = \"1\"\nPlaybackAck = \"9\"\nResponse = \"2:e30=\"\nAck = \"3\""
+    assert pref_value(text, "Ack") == .Some("3")
+    assert pref_value(text, "Response") == .Some("2:e30=")
+    assert pref_value(text, "Missing").is_none()
+}
+
+test "pref value edge cases" {
+    assert pref_value("Ack = \"1\"\nPlaybackAck = \"9\"", "Ack") == .Some("1")
+    assert pref_value("my_Ack = \"9\"", "Ack").is_none()
+    assert pref_value("x2Ack = \"9\"", "Ack").is_none()
+    assert pref_value("Global.Ack = \"5\"", "Ack") == .Some("5")
+    assert pref_value("Ack = \"\"", "Ack") == .Some("")
+    assert pref_value("Ack = \"7\"\nAck = \"unterminated", "Ack") == .Some("7")
+    assert pref_value("", "Ack").is_none()
+}
+
+test "a fresh request launches once" {
+    let now: i64 = 1_800_000_000
+    let state = WatchState {}
+    let prefs = "LaunchRequest = \"1800000000 table: 0x01\""
+    assert watch_once(mut state, prefs, now) == .Some(.{ request: "1800000000 table: 0x01" })
+    assert watch_once(mut state, prefs, now).is_none()
+    assert watch_once(mut state, "LaunchRequest = \"1800000001 b\"", now).is_some()
+}
+
+test "only recent requests count, with small skew either way" {
+    let now: i64 = 1_800_000_000
+    for row in [("1799999990 a", true), ("1800000005 a", true), ("1799999970 a", true), ("1799999969 a", false), ("1799990000 a", false), ("", false), ("not-a-time", false)] {
+        let state = WatchState {}
+        assert watch_once(mut state, "LaunchRequest = \"${row.0}\"", now).is_some() == row.1
+    }
+}
+
+test "support dir per OS" {
+    let win = core.join(core.join(core.join("A", "Blackmagic Design"), "DaVinci Resolve"), "Support")
+    assert support_dir_in(.Windows, .Some("A"), .None) == .Some(win)
+    assert support_dir_in(.Linux, .None, .Some("h")) == .Some(core.join(core.join(core.join("h", ".local"), "share"), "DaVinciResolve"))
+    assert support_dir_in(.MacOs, .Some("A"), .None).is_none()
+}
+
+test "the newest profile wins and missing ones are skipped" {
+    provide { std.sys.MemFs } {
+        assert newest_prefs("/none").is_none()
+        std.sys.Fs.make_dir_all("/p/Default")?
+        std.sys.Fs.make_dir_all("/p/Empty")?
+        std.sys.write_text("/p/Default/Fusion.prefs", "x")?
+        let .Some(found) = newest_prefs("/p") else {
+            assert false
+            return
+        }
+        assert found.path == core.join(core.join("/p", "Default"), "Fusion.prefs")
+    }
+}

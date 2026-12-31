@@ -1,0 +1,249 @@
+/// The background jobs behind the window. They take `gui.Command`s from one channel and
+/// answer with `gui.Event`s on another, so the window never blocks on a child process.
+/// The work itself is `core.session`.
+namespace gui.runner
+
+/// What the machine offers, or why it cannot run anything.
+pub struct Machine {
+    pub session: Option<core.session.Session>,
+    problem: str = "",
+}
+
+priv fn report(events: std.sync.Channel<gui.Event>, move event: gui.Event) {
+    // The window closes the channel on exit; nobody is left to tell then.
+    let _ = events.try_send(move event)
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes >= 1_000_000_000 { return "${bytes / 1_000_000_000}.${bytes / 100_000_000 % 10} GB" }
+    if bytes >= 1_000_000 { return "${bytes / 1_000_000}.${bytes / 100_000 % 10} MB" }
+    "${std.num.max(bytes / 1000, 1)} KB"
+}
+
+/// `1920x1080  ·  2.5 s  ·  24 fps`, the line under a file name.
+pub fn media_text(info: core.media.MediaInfo) -> str {
+    if info.is_image { return "${info.width}x${info.height}  ·  still image" }
+    let tenths = (info.duration_s * 10.0 + 0.5).to_u64()
+    let rate = (info.fps.num * 100 + info.fps.den / 2) / info.fps.den
+    let fps = if rate % 100 == 0 { "${rate / 100}" } else { "${rate / 100}.${rate % 100}" }
+    "${info.width}x${info.height}  ·  ${tenths / 10}.${tenths % 10} s  ·  $fps fps"
+}
+
+/// Reads size and length for queued files, apart from the jobs so a long run does not
+/// hold up the list.
+pub fn probe_files(
+    machine: Machine,
+    requests: std.sync.Channel<(u64, str)>,
+    events: std.sync.Channel<gui.Event>,
+) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let request = try { requests.recv()? } catch { std.sync.ChannelClosed => break }
+        let (id, path) = (request.0, request.1.clone())
+        let ffprobe: Option<str> = if machine.session is .Some(session) { session.setup.ffprobe.clone() } else { .None }
+        let .Some(tool) = ffprobe else {
+            report(events, .ProbeFailed { id, reason: "ffprobe not found next to autonobg or on PATH" })
+            continue
+        }
+        try {
+            let info = core.media.probe(tool, path)?
+            let detail = media_text(info)
+            let size = try { std.sys.Fs.lstat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+            if size > 0 { detail.push("  ·  ${size_text(size)}") }
+            report(events, .Probed { id, detail, frames: info.frames })
+        } catch {
+            core.media.ProbeError { path: at, reason } => report(events, .ProbeFailed { id, reason: "$at: $reason" }),
+        }
+    }
+}
+
+priv fn drain(cancel: std.sync.Channel<bool>) -> bool {
+    let asked = false
+    while cancel.try_recv().is_ok() { asked = true }
+    asked
+}
+
+priv fn forward(events: std.sync.Channel<gui.Event>, id: u64, event: core.batch.Event) {
+    match event {
+        .Finished { report: ended } => report(events, .Ended { id, report: ended.clone() }),
+        .Status { status } => match status {
+            // How a job ends is told once, by its report.
+            .State { state } => match state {
+                .Probing => report(events, .Probing { id }),
+                .Running => report(events, .Running { id }),
+                .Queued | .Done | .Failed | .Cancelled => {},
+            },
+            .Progress { progress } => report(events, .Progress {
+                id,
+                phase: progress.phase,
+                done: progress.done,
+                total: progress.total ?? 0,
+                fps: progress.fps ?? 0.0,
+            }),
+            .Log { level, message } => report(events, .Log { level: level.clone(), message: message.clone() }),
+        },
+    }
+}
+
+/// Passes on what a run reports. `jobs` are in the run's order. True once Cancel was
+/// pressed, which `stopped` remembers.
+priv fn relay(
+    event: core.session.Event,
+    jobs: Vec<gui.Job>,
+    mut stopped: bool,
+    cancel: std.sync.Channel<bool>,
+    events: std.sync.Channel<gui.Event>,
+) -> bool {
+    match event {
+        .StartingWorker => {},
+        .Rendering { done } => report(events, .Rendering { done }),
+        .Item { tick } => forward(events, jobs[tick.index].id, tick.event),
+    }
+    if drain(cancel) { stopped = true }
+    stopped
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The items of `plan` that would run over outputs already on disk, complete or not.
+pub fn overwritten(plan: core.batch.Plan) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for i in 0..plan.items.len() {
+        let item = plan.items[i]
+        if !(item.action is .Run) { continue }
+        let found = false
+        for kind in plan.opts.formats {
+            // Whether the input is a still is only known once probed, so look for both.
+            for is_image in [false, true] {
+                let path = core.ffmpeg.output_path(plan.opts.out_dir, item.stem, kind, is_image)
+                let sequence = kind == core.ffmpeg.OutputKind.PngSeq && !is_image
+                if exists(if sequence { core.parent(path) ?? path.clone() } else { path.clone() }) { found = true }
+            }
+        }
+        if found { out.push(i) }
+    }
+    out
+}
+
+priv fn run_files(
+    session: core.session.Session,
+    jobs: Vec<gui.Job>,
+    raw: core.job.Options,
+    skip_existing: bool,
+    replace: bool,
+    cancel: std.sync.Channel<bool>,
+    events: std.sync.Channel<gui.Event>,
+) -> gui.RunEnd needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { core.session.Error } {
+    let opts = session.options(raw)?
+    opts.out_dir = core.session.absolute(opts.out_dir)?
+    let found: Vec<core.batch.Found> = []
+    let stems: Vec<str> = []
+    for job in jobs {
+        if job.source is .File { path } {
+            found.push(.Input { path: core.session.absolute(path)? })
+            stems.push(job.stem.clone())
+        }
+    }
+    let skip_with: Option<str> = if skip_existing { .Some(session.tools()?.ffprobe.clone()) } else { .None }
+    let plan = try { core.batch.plan_named(found, stems, move opts, skip_with)? } catch {
+        core.batch.Refused { message } => return .Failed { why: message.clone() },
+    }
+    if !replace {
+        let ids: Vec<u64> = []
+        for i in overwritten(plan) { ids.push(jobs[i].id) }
+        if !ids.is_empty() { return .WouldReplace { ids } }
+    }
+    let stopped = false
+    let _ = session.run_plan(plan, false, { event => relay(event, jobs, mut stopped, cancel, events) })?
+    .Finished
+}
+
+priv fn run_clips(
+    session: core.session.Session,
+    jobs: Vec<gui.Job>,
+    raw: core.job.Options,
+    cancel: std.sync.Channel<bool>,
+    events: std.sync.Channel<gui.Event>,
+) -> gui.RunEnd needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.session.Error } {
+    let opts = session.options(raw)?
+    // Resolve keeps the files it imported, so a run never writes over an earlier one.
+    opts.out_dir = core.join(core.session.absolute(opts.out_dir)?, "${std.sys.Clock.wall().ns / 1_000_000}")
+    let ids: Vec<str> = []
+    for job in jobs {
+        if job.source is .Clip { clip } { ids.push(clip.item_id.clone()) }
+    }
+    let stopped = false
+    let done = session.resolve_run(.Items { ids }, move opts, { event => relay(event, jobs, mut stopped, cancel, events) })?
+    let placed: u64 = 0
+    let refused: u64 = 0
+    for p in done.placed {
+        if p.ok { placed += 1 } else { refused += 1 }
+    }
+    .Imported { placed, refused }
+}
+
+priv fn run_jobs(
+    machine: Machine,
+    jobs: Vec<gui.Job>,
+    raw: core.job.Options,
+    skip_existing: bool,
+    replace: bool,
+    cancel: std.sync.Channel<bool>,
+    events: std.sync.Channel<gui.Event>,
+) -> gui.RunEnd needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(session) = machine.session else { return .Failed { why: machine.problem.clone() } }
+    try {
+        if jobs.any({ j => j.source is .Clip }) {
+            run_clips(session, jobs, raw, cancel, events)?
+        } else {
+            run_files(session, jobs, raw, skip_existing, replace, cancel, events)?
+        }
+    } catch {
+        e => .Failed { why: e.message() },
+    }
+}
+
+/// The timeline name and the selected source clips, or every one when none is selected.
+priv fn timeline_clips() -> (str, Vec<core.resolve_flow.ClipSource>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.resolve_flow.FlowError } {
+    let bridge = try { core.session.open_bridge()? } catch { e => fail core.resolve_flow.FlowError { message: e.message() } }
+    let info = core.resolve_flow.timeline_info(mut bridge)?
+    let sources = core.resolve_flow.source_items(info)
+    let ids: Vec<str> = []
+    for item in sources {
+        if item.selected { ids.push(item.item_id.clone()) }
+    }
+    if ids.is_empty() {
+        for item in sources { ids.push(item.item_id.clone()) }
+    }
+    if ids.is_empty() { return (info.timeline.clone(), []) }
+    (info.timeline.clone(), core.resolve_flow.clip_sources(mut bridge, ids)?)
+}
+
+/// Serves commands until the channel closes.
+pub fn work(
+    machine: Machine,
+    commands: std.sync.Channel<gui.Command>,
+    cancel: std.sync.Channel<bool>,
+    events: std.sync.Channel<gui.Event>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    loop {
+        let command = try { commands.recv()? } catch { std.sync.ChannelClosed => break }
+        match move command {
+            // The rest belongs to `probe_files`, `gui.desk.serve` and `gui.hub_worker.serve`.
+            .Probe { .. } | .PickFiles | .PickFolder | .PickSourceFolder { .. } | .Reveal { .. }
+            | .Search { .. } | .Inspect { .. } | .SaveModel { .. } | .DeleteModel { .. } => {},
+            .Run { jobs, opts, skip_existing, replace } => {
+                let end = run_jobs(machine, jobs, opts, skip_existing, replace, cancel, events)
+                let _ = drain(cancel)
+                report(events, .RunEnded { end })
+            },
+            .ListClips => try {
+                let (timeline, clips) = timeline_clips()?
+                report(events, .Clips { timeline: timeline.clone(), clips: clips.clone() })
+            } catch {
+                core.resolve_flow.FlowError { message } => report(events, .ResolveFailed { message: message.clone() }),
+            },
+        }
+    }
+}

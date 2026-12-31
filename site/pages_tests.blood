@@ -1,0 +1,74 @@
+namespace site
+
+test "nav lists every page and marks only the current one" {
+    let out = site.nav([
+        Page { slug: "index", title: "Overview", source: "" },
+        Page { slug: "cli", title: "CLI <ref>", source: "" },
+    ], "cli")
+    assert out == "<ul>\n<li><a href=\"index.html\">Overview</a></li>\n<li><a href=\"cli.html\" aria-current=\"page\">CLI &lt;ref&gt;</a></li>\n</ul>"
+}
+
+test "markdown links become flat html links" {
+    assert site.rewrite_url("protocol.md") == "protocol.html"
+    assert site.rewrite_url("../docs/bridge.md#mailbox") == "bridge.html#mailbox"
+    assert site.rewrite_url("#errors") == "#errors"
+    assert site.rewrite_url("style.css") == "style.css"
+    assert site.rewrite_url("https://example.com/README.md") == "https://example.com/README.md"
+}
+
+test "rewriting touches links and leaves code alone" {
+    let out = site.render_markdown("[p](protocol.md) and `href=\"x.md\"`\n")
+    assert out.contains("<a href=\"protocol.html\">p</a>")
+    assert out.contains("<code>href=&quot;x.md&quot;</code>")
+}
+
+test "headings get anchors and raw html is escaped" {
+    let out = site.render_markdown("## Sandbox rules\n\n<script>alert(1)</script>\n")
+    assert out.contains("<h2 id=\"sandbox-rules\">")
+    assert !out.contains("<script>")
+}
+
+test "broken links name the page and the url" {
+    let files: Vec<File> = [
+        File { name: "a.html", text: "<h1 id=\"top\">A</h1><a href=\"b.html#here\">ok</a><a href=\"#top\">ok</a><a href=\"https://x.io\">ok</a>" },
+        File { name: "b.html", text: "<h2 id=\"here\">B</h2><a href=\"c.html\">no</a><a href=\"a.html#gone\">no</a>" },
+    ]
+    let broken = site.broken_links(files, [])
+    assert std.text.join(broken, ", ") == "b.html: c.html, b.html: a.html#gone"
+}
+
+test "layout fills title, nav, body and style, escaping the title" {
+    let out = site.layout("A & B", "<ul>NAV</ul>", "<p>BODY</p>\n", site.STYLE_LINK)
+    assert out.contains("<title>A &amp; B | auto-nobg</title>")
+    assert out.contains("<ul>NAV</ul>\n</nav>")
+    assert out.contains("<p>BODY</p>\n</main>")
+    assert out.contains("<link rel=\"stylesheet\" href=\"style.css\">")
+    assert out.contains("aria-hidden=\"true\"")
+}
+
+test "every page has a distinct slug matching its source file" {
+    let seen: Set<str> = Set.new()
+    for page in site.pages() {
+        assert seen.insert(page.slug.clone())
+        assert page.source.ends_with("/${page.slug}.md")
+    }
+}
+
+test "a missing image is broken, a copied one is not" {
+    let files: Vec<File> = [
+        File { name: "a.html", text: site.render_markdown("[![x](img/x.png)](img/x.png) ![y](img/y.png) `src=\"z\"`\n") },
+    ]
+    let broken = site.broken_links(files, ["img/x.png"])
+    assert std.text.join(broken, ", ") == "a.html: img/y.png"
+}
+
+test "images are copied byte for byte and named for links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("static/img")?
+        let bytes: Vec<u8> = [137, 80, 0, 255]
+        std.sys.Fs.write_atomic("static/img/shot.png", bytes.view_of())?
+        let names = site.copy_images("static/img", "dist/img")?
+        assert std.text.join(names, ",") == "img/shot.png"
+        assert std.sys.Fs.read("dist/img/shot.png")? == std.sys.Fs.read("static/img/shot.png")?
+    }
+}

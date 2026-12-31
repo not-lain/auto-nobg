@@ -1,0 +1,85 @@
+namespace core.rpc
+
+priv fn result_of(line: str) -> (u64, str) {
+    match decode_line(line) {
+        .Result { id, json } => (id, json.clone()),
+        _ => (0, "not a result"),
+    }
+}
+
+priv fn malformed(line: str) -> bool {
+    decode_line(line) is .Malformed { .. }
+}
+
+test "request line" {
+    assert encode_request(7, "hello", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"hello\",\"params\":{}}\n"
+}
+
+test "result keeps its raw json" {
+    let got = result_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"job_id\":\"j1\",\"frames\":240,\"outputs\":[\"a\"]}}\r")
+    assert got.0 == 3
+    assert got.1 == "{\"job_id\":\"j1\",\"frames\":240,\"outputs\":[\"a\"]}"
+    assert result_of("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}").1 == "{}"
+}
+
+test "error answer" {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":1001,\"message\":\"accept the license\",\"data\":{\"kind\":\"MODEL_GATED\",\"detail\":\"403\"}}}"
+    let .Error { error } = decode_line(line) else {
+        assert false
+        return
+    }
+    assert error.id == 2 && error.code == 1001
+    assert error.kind == ErrorKind.ModelGated && error.message == "accept the license" && error.detail == "403"
+}
+
+test "parse error has a null id and negative code" {
+    let .Error { error } = decode_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"bad\"}}") else {
+        assert false
+        return
+    }
+    assert error.id == 0 && error.code == -32700 && error.kind == ErrorKind.Internal
+}
+
+test "progress with and without a total" {
+    let .Progress { progress } = decode_line("{\"jsonrpc\":\"2.0\",\"method\":\"progress\",\"params\":{\"job_id\":\"j1\",\"stage\":\"infer\",\"done\":120,\"total\":240,\"fps\":8.1}}") else {
+        assert false
+        return
+    }
+    assert progress.phase == Stage.Infer
+    assert progress.job_id == "j1" && progress.phase == .Infer && progress.done == 120
+    assert progress.total == .Some(240)
+    assert progress.fps == .Some(8.1)
+    let .Progress { progress } = decode_line("{\"jsonrpc\":\"2.0\",\"method\":\"progress\",\"params\":{\"job_id\":\"pull:x\",\"stage\":\"download\",\"done\":5,\"total\":null,\"fps\":null}}") else {
+        assert false
+        return
+    }
+    assert progress.total.is_none() && progress.fps.is_none()
+}
+
+test "log notification" {
+    let .Log { level, message } = decode_line("{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":{\"level\":\"warn\",\"message\":\"CUDA unavailable\"}}") else {
+        assert false
+        return
+    }
+    assert level == "warn" && message == "CUDA unavailable"
+}
+
+test "noise on stdout is malformed" {
+    assert malformed("Downloading torch (2.3GiB)")
+    assert malformed("")
+    assert malformed("{\"jsonrpc\":\"2.0\"}")
+    assert malformed("{\"id\":1,\"result\":{}} trailing")
+    assert malformed("{\"jsonrpc\":\"2.0\",\"method\":\"other\",\"params\":{}}")
+}
+
+test "every error kind reads back from its wire name" {
+    let kinds: Vec<ErrorKind> = [.ParseError, .BadRequest, .MethodNotFound, .ModelGated, .ModelUnknown, .DownloadFailed, .FfmpegFailed, .Oom, .Cancelled, .Busy, .Internal]
+    for kind in kinds {
+        let line = "{\"id\":1,\"error\":{\"code\":1,\"message\":\"m\",\"data\":{\"kind\":\"${kind.name()}\"}}}"
+        let .Error { error } = decode_line(line) else {
+            assert false
+            return
+        }
+        assert error.kind == kind
+    }
+}

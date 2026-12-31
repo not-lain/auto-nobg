@@ -1,0 +1,46 @@
+namespace core.pipeline
+
+priv fn fake() -> core.worker.Launch {
+    core.worker.Launch { program: "python", args: ["core/testdata/fake_worker.py"] }
+}
+
+priv fn outcome(mut w: core.worker.WorkerClient, job_id: str, mut seen: Vec<str>) -> str needs { std.sys.Process } {
+    let opts = core.job.JobOptions { model_id: "fake", formats: [.Matte], out_dir: "unused" }
+    let input = Input { job_id: job_id.clone(), path: "no-such-file.mp4", stem: "x", range: .None }
+    try {
+        let _ = run(mut w, .{ ffmpeg: "ffmpeg", ffprobe: "ffprobe" }, opts, input, { s =>
+            if s is .State { state } { seen.push("$state") }
+            false
+        })?
+        "finished"
+    } catch {
+        e => "${e.state}: ${e.message()}"
+    }
+}
+
+@tag("process")
+test "an unreadable input ends Failed without reaching the worker" {
+    provide { std.sys.Host } {
+        let w = core.worker.start(fake())?
+        let seen: Vec<str> = []
+        let ended = outcome(mut w, "j1", mut seen)
+        core.worker.shutdown(move w)
+        assert ended.starts_with("JobState.Failed: no-such-file.mp4")
+        assert seen == ["JobState.Probing", "JobState.Failed"]
+    }
+}
+
+priv fn refused(start: core.job.JobState, event: core.job.JobEvent) -> str {
+    let state = start
+    try {
+        advance(mut state, "j1", event, { _ => false })?
+        "moved to $state"
+    } catch {
+        e => "$state: ${e.message()}",
+    }
+}
+
+test "a transition the table refuses is an error, not dropped" {
+    assert refused(.Done, .RunStarted) == "JobState.Done: a job in JobState.Done cannot take JobEvent.RunStarted"
+    assert refused(.Queued, .ProbeStarted) == "moved to JobState.Probing"
+}

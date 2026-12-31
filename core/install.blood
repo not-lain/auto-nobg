@@ -1,0 +1,78 @@
+/// Installs the bundled Lua script into DaVinci Resolve's Scripts menu.
+namespace core.install
+
+const MAILBOX_TOKEN: str = "__AUTONOBG_MAILBOX_DIR__"
+const SCRIPT_NAME: str = "AutoNobg.lua"
+
+/// Why the script was not installed.
+pub enum InstallError {
+    /// The bundled script cannot be read, or has no place for the mailbox.
+    BadBundle { path: str, reason: str },
+    /// The variable naming Resolve's folder is unset.
+    NoResolveDir,
+    NoMailbox { reason: str },
+    Write { path: str, reason: str },
+}
+
+pub fn InstallError.message(e: InstallError) -> str {
+    match e {
+        .BadBundle { path, reason } => "$path: $reason",
+        .NoResolveDir => "cannot find Resolve's Scripts folder: APPDATA or HOME is not set",
+        .NoMailbox { reason } => reason.clone(),
+        .Write { path, reason } => "$path: $reason",
+    }
+}
+
+/// Resolve's per-user `Fusion/Scripts/Utility` folder, `.None` when the variable naming
+/// the home or roaming folder is unset.
+pub fn utility_dir(os: std.os.Os, app_data: Option<str>, home: Option<str>) -> Option<str> {
+    let .Some(support) = core.launcher.support_dir_in(os, app_data, home) else { return .None }
+    .Some(core.join(core.join(core.join(support, "Fusion"), "Scripts"), "Utility"))
+}
+
+/// `text` as a double-quoted Lua string literal.
+pub fn lua_string(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    "\"$escaped\""
+}
+
+/// Writes `text` to `path` unless the file already holds exactly that. Returns
+/// whether it wrote.
+pub fn write_if_changed(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    if std.sys.Fs.exists(path)? && std.sys.Fs.read(path)? == bytes {
+        return false
+    }
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+    true
+}
+
+/// Installs `<resource_dir>/resolve/AutoNobg.bundled.lua` with the mailbox dir
+/// filled in, and creates the mailbox. Returns the installed script's path.
+pub fn install_resolve_script(resource_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { InstallError } {
+    let source = core.join(core.join(resource_dir, "resolve"), "AutoNobg.bundled.lua")
+    let template = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        std.sys.IoError { kind } => fail InstallError.BadBundle { path: source.clone(), reason: "$kind" },
+        std.Malformed { .. } => fail InstallError.BadBundle { path: source.clone(), reason: "not UTF-8" },
+    }
+    if !template.contains(MAILBOX_TOKEN) {
+        fail InstallError.BadBundle { path: source.clone(), reason: "no place for the mailbox folder" }
+    }
+    let mailbox = try { core.bridge.mailbox()? } catch {
+        core.env.SetupError { reason } => fail InstallError.NoMailbox { reason: reason.clone() },
+    }
+    let dir = utility_dir(std.os.target(), std.sys.Env.var("APPDATA"), std.sys.Env.var("HOME"))
+    let .Some(dir) = dir else { fail InstallError.NoResolveDir }
+    let target = core.join(dir, SCRIPT_NAME)
+    try {
+        // Resolve's Lua cannot create folders.
+        std.sys.Fs.make_dir_all(mailbox)?
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = write_if_changed(target, template.replace(MAILBOX_TOKEN, lua_string(mailbox)))?
+    } catch {
+        std.sys.IoError { kind, path } => fail InstallError.Write { path: path.clone(), reason: "$kind" },
+    }
+    target
+}

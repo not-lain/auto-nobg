@@ -1,0 +1,142 @@
+/// "Open from Resolve": the sandboxed script writes a launch request into Fusion.prefs,
+/// and this watcher sees it land on disk and starts the app.
+namespace core.launcher
+
+/// Fusion.prefs keeps the last request across sessions, so only a fresh one is a click.
+const REQUEST_MAX_AGE_SECS: i64 = 30
+const LAUNCH_KEY: str = "LaunchRequest"
+
+/// What the watcher has already acted on.
+pub struct WatchState {
+    last_request: str = "",
+}
+
+/// A click that should open the app.
+@derive(Eq, Show)
+pub struct LaunchAction {
+    request: str,
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// The value of the last `key = "..."` in `text`. The key must start a word, so
+/// `PlaybackAck` does not match `Ack`.
+pub fn pref_value(text: str, key: str) -> Option<str> {
+    let needle = "$key = \""
+    let found: Option<str> = .None
+    loop (from: u64 = 0) {
+        let at = try { text.find_from(needle, from)? } catch { std.NotFound => break }
+        let start = at + needle.len()
+        let end = try { text.find_from("\"", start)? } catch { std.NotFound => break }
+        if at == 0 || !is_word(text.byte(at - 1)) { found = .Some(text[start..end].clone()) }
+        continue(end)
+    }
+    found
+}
+
+/// Requests are `"<unix seconds> <nonce>"`, written by the Lua script.
+priv fn is_fresh(request: str, now_secs: i64) -> bool {
+    let parts = request.trim().split(" ")
+    if parts.is_empty() { return false }
+    let at: i64 = std.num.parse_i64(parts[0]) ?? 0
+    let age = if now_secs > at { now_secs - at } else { at - now_secs }
+    at > 0 && age <= REQUEST_MAX_AGE_SECS
+}
+
+/// Reads the prefs text. Each request is acted on at most once.
+pub fn watch_once(mut state: WatchState, prefs: str, now_secs: i64) -> Option<LaunchAction> {
+    let .Some(request) = pref_value(prefs, LAUNCH_KEY) else { return .None }
+    if request == state.last_request { return .None }
+    state.last_request = request.clone()
+    if is_fresh(request, now_secs) { .Some(.{ request }) } else { .None }
+}
+
+/// The folder Resolve keeps `Fusion/Profiles` and `Fusion/Scripts` under.
+pub fn support_dir_in(os: std.os.Os, app_data: Option<str>, home: Option<str>) -> Option<str> {
+    let parts: Vec<str> = match os {
+        .Windows => ["Blackmagic Design", "DaVinci Resolve", "Support"],
+        .MacOs => ["Library", "Application Support", "Blackmagic Design", "DaVinci Resolve"],
+        .Linux | .Wasm => [".local", "share", "DaVinciResolve"],
+    }
+    let base = if os is .Windows { app_data } else { home }
+    let .Some(dir) = base else { return .None }
+    if dir.is_empty() { return .None }
+    let out = dir.clone()
+    for p in parts { out = core.join(out, p) }
+    .Some(out)
+}
+
+/// A prefs file and when it last changed.
+pub struct Prefs {
+    path: str,
+    modified_ns: i64,
+}
+
+/// The most recently written `<profiles>/*/Fusion.prefs`.
+pub fn newest_prefs(profiles: str) -> Option<Prefs> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(profiles)? } catch { std.sys.IoError { .. } => return .None }
+    let best: Option<Prefs> = .None
+    for entry in entries {
+        let path = core.join(core.join(profiles, entry.name), "Fusion.prefs")
+        let modified_ns = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        let newer = if best is .Some(b) { modified_ns > b.modified_ns } else { true }
+        if newer { best = .Some(.{ path, modified_ns }) }
+    }
+    best
+}
+
+/// This user's newest Fusion.prefs.
+pub fn fusion_prefs_path() -> Option<Prefs> needs { std.sys.Env, std.sys.Fs } {
+    let support = support_dir_in(std.os.target(), std.sys.Env.var("APPDATA"), std.sys.Env.var("HOME"))
+    let .Some(dir) = support else { return .None }
+    newest_prefs(core.join(core.join(dir, "Fusion"), "Profiles"))
+}
+
+/// Starts `program` so that it outlives this process.
+priv fn launch(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    match move child.detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child: stuck, error } = e
+            stuck.abort()
+            fail error
+        },
+    }
+}
+
+/// Watches Fusion.prefs once a second, while `exe` exists, and runs `exe args` on each click. A lock
+/// file in `data_dir` keeps it to one watcher per user; a second one returns at once.
+pub fn watch(data_dir: str, exe: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_dir)?
+    let held = std.sys.Fs.try_lock_path(core.join(data_dir, "resolve-watcher.lock"))?
+    let .Some(lock) = move held else { return }
+    let state = WatchState {}
+    defer lock.release()
+    let seen: i64 = 0
+    loop {
+        // An uninstall removed the binary: nothing is left to launch.
+        if (try std.sys.Fs.exists(exe)) is .Ok(false) { break }
+        if fusion_prefs_path() is .Some(prefs) {
+            if prefs.modified_ns != seen {
+                // The time is recorded only after a read succeeds, so a failed read retries.
+                let read = try { Option.Some(std.sys.Fs.read(prefs.path)?) } catch { std.sys.IoError { .. } => .None }
+                if read is .Some(bytes) {
+                    seen = prefs.modified_ns
+                    let now = std.sys.Clock.wall().ns / 1_000_000_000
+                    if watch_once(mut state, core.bridge.decode_text(bytes.view_of()), now).is_some() {
+                        try { launch(exe, args)? } catch {
+                            std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("autonobg watcher: $path: $kind"),
+                        }
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}

@@ -1,0 +1,732 @@
+/// Everything the window shows, and the one function that changes it.
+namespace gui
+
+/// How `gui.run` starts.
+pub struct Options {
+    /// Sources come from the Resolve timeline and results are imported back.
+    resolve: bool = false,
+    /// Files queued at startup.
+    inputs: Vec<str> = [],
+}
+
+/// A model the picker offers.
+pub struct ModelChoice {
+    id: str,
+    name: str,
+    gated: bool,
+    prompts: bool,
+    /// Added from the Hub, so it can be removed.
+    user: bool = false,
+    /// Its Hub repo, so that search results know what is already listed.
+    repo: str = "",
+}
+
+/// What a queue entry is made from.
+pub enum Source {
+    File { path: str },
+    Clip { clip: core.resolve_flow.ClipSource },
+}
+
+/// What is known about a row's source.
+pub enum Info {
+    Reading,
+    /// Size, duration and the like.
+    Known { text: str },
+    Unreadable { reason: str },
+}
+
+/// Where a row is in the run that last took it.
+pub enum Status {
+    Queued,
+    Probing,
+    /// `stage` is `.None` until the worker first reports.
+    Running { stage: Option<core.rpc.Stage>, done: u64, fps: f64 },
+    Done,
+    /// The outputs were already there.
+    Skipped,
+    Failed { why: str },
+    Cancelled,
+}
+
+/// One row of the queue.
+pub struct QueueItem {
+    id: u64,
+    source: Source,
+    name: str,
+    info: Info = .Reading,
+    status: Status = .Queued,
+    /// Part of the run in progress or of the last one.
+    in_run: bool = false,
+    /// Frames, once known.
+    total: u64 = 0,
+}
+
+/// The processing choices.
+pub struct Settings {
+    model: u64 = 0,
+    prompt: str = "",
+    prores: bool = true,
+    png: bool = false,
+    matte: bool = false,
+    device: core.job.Device = .Auto,
+    batch: u64 = 1,
+    half: bool = true,
+    refine: bool = false,
+    /// Temporal smoothing in hundredths, 0 to 90.
+    smooth: u64 = 0,
+    out_dir: str = "",
+    /// "Add folder..." also reads subfolders.
+    recursive: bool = false,
+    skip_existing: bool = false,
+}
+
+/// The line at the bottom of the window.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Info,
+    Warn,
+    Bad,
+    Good,
+}
+
+pub struct Notice {
+    tone: Tone,
+    text: str,
+}
+
+/// Where the window is between Start and the last job.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle,
+    Running,
+    Cancelling,
+}
+
+/// A run held back because it would overwrite files, until Start confirms it.
+pub struct Replace {
+    /// The rows of the held run.
+    run: Vec<u64>,
+    /// The ones among them with outputs already on disk.
+    replaced: Vec<u64>,
+}
+
+pub struct AppState {
+    resolve: bool = false,
+    timeline: str = "",
+    models: Vec<ModelChoice>,
+    items: Vec<QueueItem> = [],
+    next_id: u64 = 1,
+    settings: Settings = Settings {},
+    /// The path typed into the add field.
+    path_draft: str = "",
+    phase: Phase = .Idle,
+    notice: Notice,
+    replace: Option<Replace> = .None,
+    hf_token: bool = false,
+    hub: gui.Hub = gui.Hub {},
+}
+
+/// One input of a run, as the background job takes it.
+pub struct Job {
+    id: u64,
+    source: Source,
+    /// The output name, distinct across the whole queue so a re-run finds it again.
+    stem: str,
+}
+
+/// What the window asks the background job to do.
+pub enum Command {
+    Probe { id: u64, path: str },
+    /// Without `replace`, a run that would overwrite files ends at once and says which.
+    Run { jobs: Vec<Job>, opts: core.job.Options, skip_existing: bool, replace: bool },
+    PickSourceFolder { recursive: bool },
+    Search { seq: u64, query: str, only_compatible: bool },
+    Inspect { repo: str },
+    SaveModel { model: core.models.HubResult },
+    DeleteModel { id: str },
+    ListClips,
+    PickFiles,
+    PickFolder,
+    Reveal { path: str },
+}
+
+/// How a `Run` command ended. Every one gets exactly one.
+pub enum RunEnd {
+    Finished,
+    /// A Resolve run, and what the timeline took.
+    Imported { placed: u64, refused: u64 },
+    /// Nothing ran: these rows have outputs that would be overwritten.
+    WouldReplace { ids: Vec<u64> },
+    Failed { why: str },
+}
+
+/// What the background job reports.
+pub enum Event {
+    Probed { id: u64, detail: str, frames: u64 },
+    ProbeFailed { id: u64, reason: str },
+    Probing { id: u64 },
+    Running { id: u64 },
+    Progress { id: u64, phase: core.rpc.Stage, done: u64, total: u64, fps: f64 },
+    Ended { id: u64, report: core.batch.ItemReport },
+    Rendering { done: u64 },
+    Log { level: str, message: str },
+    Clips { timeline: str, clips: Vec<core.resolve_flow.ClipSource> },
+    ResolveFailed { message: str },
+    RunEnded { end: RunEnd },
+    Picked { paths: Vec<str> },
+    FolderPicked { path: str },
+    DialogFailed { reason: str },
+    SearchDone { seq: u64, results: Vec<core.models.HubResult> },
+    SearchFailed { seq: u64, reason: str },
+    Inspected { model: core.models.HubResult },
+    InspectFailed { repo: str, reason: str },
+    /// The registry changed; `selected` is the id to choose, when one was added.
+    Models { models: Vec<ModelChoice>, selected: str },
+    SaveFailed { reason: str },
+}
+
+/// Something the window can tell `update`.
+pub enum Msg {
+    AddFiles,
+    SetPathDraft { text: str },
+    AddPath,
+    AddFolder,
+    ToggleRecursive,
+    ToggleSkipExisting,
+    RetryFailed,
+    OpenHub,
+    CloseHub,
+    SetHubQuery { text: str },
+    ToggleShowAll,
+    AskAdd { repo: str },
+    ConfirmAdd,
+    BackToResults,
+    RemoveModel { id: str },
+    RemoveItem { id: u64 },
+    ClearFinished,
+    Refresh,
+    SetModel { index: u64 },
+    SetPrompt { text: str },
+    ToggleOutput { kind: core.ffmpeg.OutputKind },
+    SetDevice { device: core.job.Device },
+    StepBatch { up: bool },
+    ToggleHalf,
+    ToggleRefine,
+    SetSmooth { hundredths: u64 },
+    SetOutDir { text: str },
+    BrowseOutDir,
+    RevealOutDir,
+    Start,
+    Cancel,
+    Tick,
+    Quit,
+    Worker { event: Event },
+}
+
+/// Work `update` asks the shell to do.
+pub enum Effect {
+    Send { command: Command },
+    CancelRun,
+    Quit,
+}
+
+const MAX_BATCH: u64 = 16
+pub const MAX_SMOOTH: u64 = 90
+
+/// The models offered when the registry cannot be read.
+pub fn default_models() -> Vec<ModelChoice> {
+    [
+        ModelChoice { id: "feynobg", name: "FeyNobg", gated: false, prompts: false },
+        ModelChoice { id: "sam3", name: "SAM3", gated: true, prompts: true },
+    ]
+}
+
+/// The starting state and the effects that fill it.
+pub fn init(move options: Options, move models: Vec<ModelChoice>, move out_dir: str, hf_token: bool) -> (AppState, Vec<Effect>) {
+    let models = if models.is_empty() { default_models() } else { models }
+    let hint = if options.resolve { "Reading the Resolve timeline..." } else { "Add videos or images, then press Start." }
+    let s = AppState {
+        resolve: options.resolve,
+        models,
+        settings: Settings { out_dir },
+        notice: Notice { tone: .Info, text: hint.clone() },
+        hf_token,
+    }
+    let effects: Vec<Effect> = []
+    if options.resolve {
+        effects.push(.Send { command: .ListClips })
+    } else {
+        add_paths(mut s, options.inputs, mut effects)
+    }
+    (s, effects)
+}
+
+pub fn AppState.model(s: AppState) -> ModelChoice {
+    let at = if s.settings.model < s.models.len() { s.settings.model } else { 0 }
+    let m = s.models[at]
+    ModelChoice { id: m.id.clone(), name: m.name.clone(), gated: m.gated, prompts: m.prompts }
+}
+
+pub fn AppState.outputs(s: AppState) -> Vec<core.ffmpeg.OutputKind> {
+    let out: Vec<core.ffmpeg.OutputKind> = []
+    if s.settings.prores { out.push(.ProRes4444) }
+    if s.settings.png { out.push(.PngSeq) }
+    if s.settings.matte { out.push(.Matte) }
+    out
+}
+
+/// Has its outputs, so Start leaves it alone.
+pub fn QueueItem.is_finished(item: QueueItem) -> bool { item.status is .Done || item.status is .Skipped }
+
+/// Whether Start runs this item.
+pub fn QueueItem.is_pending(item: QueueItem) -> bool { !item.is_finished() }
+
+pub fn QueueItem.is_busy(item: QueueItem) -> bool { item.status is .Probing || item.status is .Running }
+
+pub fn AppState.pending(s: AppState) -> u64 {
+    let n: u64 = 0
+    for item in s.items {
+        if item.is_pending() { n += 1 }
+    }
+    n
+}
+
+pub fn AppState.can_start(s: AppState) -> bool {
+    s.phase == .Idle && s.pending() > 0 && !s.outputs().is_empty() && !s.settings.out_dir.trim().is_empty()
+}
+
+/// How far one item is, from 0 to 1.
+pub fn QueueItem.fraction(item: QueueItem) -> f64 {
+    match item.status {
+        .Done | .Skipped => 1.0,
+        .Queued | .Probing | .Failed { .. } | .Cancelled => 0.0,
+        .Running { stage, done } => match stage {
+            .Some(.Infer) => if item.total > 0 { std.num.min(done.to_f64() / item.total.to_f64(), 1.0) } else { 0.0 },
+            .Some(.Finalize) => 1.0,
+            .Some(.LoadModel) | .Some(.Download) | .None => 0.0,
+        },
+    }
+}
+
+/// The run bar's numbers.
+pub struct Overall {
+    fraction: f64,
+    done: u64,
+    failed: u64,
+    jobs: u64,
+    fps: f64,
+    /// Seconds left at the current rate, when both are known.
+    eta_s: Option<u64>,
+}
+
+/// Jobs are weighted by their frames, so a long clip does not count like a still. Until
+/// every length is known they count alike.
+pub fn AppState.overall(s: AppState) -> Overall {
+    let jobs: u64 = 0
+    let done: u64 = 0
+    let failed: u64 = 0
+    let by_job: f64 = 0.0
+    let by_frame: f64 = 0.0
+    let frames: u64 = 0
+    let fps = 0.0
+    let left: u64 = 0
+    let unknown = false
+    for item in s.items {
+        if !item.in_run { continue }
+        // A skipped job takes no time, so it must not move the rate or the estimate.
+        jobs += 1
+        if item.status is .Skipped {
+            done += 1
+            by_job += 1.0
+            continue
+        }
+        by_job += item.fraction()
+        by_frame += item.fraction() * item.total.to_f64()
+        frames += item.total
+        match item.status {
+            .Done => done += 1,
+            // Nothing is left to do for it, so its frames leave the total.
+            .Failed { .. } => {
+                failed += 1
+                frames -= item.total
+            },
+            .Skipped | .Cancelled => {},
+            .Running { done: so_far, fps: rate } => {
+                fps = rate
+                if item.total == 0 { unknown = true } else if item.total > so_far { left += item.total - so_far }
+            },
+            .Queued | .Probing => {
+                if item.total == 0 { unknown = true } else { left += item.total }
+            },
+        }
+    }
+    let fraction = if jobs == 0 { 0.0 } else if unknown || frames == 0 { by_job / jobs.to_f64() } else { by_frame / frames.to_f64() }
+    let eta_s: Option<u64> = if s.phase == .Running && fps > 0.0 && !unknown { .Some((left.to_f64() / fps + 0.5).to_u64()) } else { .None }
+    Overall { fraction, done, failed, jobs, fps, eta_s }
+}
+
+priv fn clean_path(text: str) -> str {
+    // Explorer's "Copy as path" wraps the path in quotes.
+    let t = text.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..t.len() - 1].clone() } else { t.clone() }
+}
+
+priv fn add_paths(mut s: AppState, paths: Vec<str>, mut effects: Vec<Effect>) {
+    for raw in paths {
+        let path = clean_path(raw)
+        if path.is_empty() || has_path(s, path) { continue }
+        let id = s.next_id
+        s.next_id += 1
+        s.items.push(QueueItem { id, source: .File { path: path.clone() }, name: core.file_name(path) })
+        s.replace = .None
+        effects.push(.Send { command: .Probe { id, path } })
+    }
+}
+
+priv fn has_path(s: AppState, path: str) -> bool {
+    for item in s.items {
+        if item.source is .File { path: other } {
+            if other == path { return true }
+        }
+    }
+    false
+}
+
+priv fn index_of(s: AppState, id: u64) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn say(mut s: AppState, tone: Tone, text: str) { s.notice = Notice { tone, text: text.clone() } }
+
+priv fn without(mut s: AppState, keep: QueueItem -> bool) {
+    let kept: Vec<QueueItem> = []
+    for item in s.items {
+        if keep(item) { kept.push(item.clone()) }
+    }
+    s.items = kept
+}
+
+/// The choices as the shared validator takes them. The prompt field is hidden for a
+/// model without prompt support, so what was typed for another model is not sent.
+priv fn run_options(s: AppState) -> core.job.Options {
+    let model = s.model()
+    let formats: Vec<str> = []
+    for kind in s.outputs() { formats.push(kind.wire_name()) }
+    core.job.Options {
+        model_id: .Some(model.id.clone()),
+        prompt: if model.prompts { .Some(s.settings.prompt.trim().clone()) } else { .None },
+        device: .Some(s.settings.device.name()),
+        batch_size: .Some(s.settings.batch),
+        half: s.settings.half,
+        refine_foreground: s.settings.refine,
+        temporal_smooth: s.settings.smooth.to_f64() / 100.0,
+        formats: .Some(formats),
+        out_dir: .Some(s.settings.out_dir.trim().clone()),
+    }
+}
+
+/// Every queued item's output name, in queue order. Timeline clips are named by the run
+/// that imports them, so theirs are empty.
+priv fn stems(items: Vec<QueueItem>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for item in items {
+        if item.source is .File { path } { paths.push(path.clone()) }
+    }
+    let named = core.batch.stems_for(paths)
+    let out: Vec<str> = []
+    let next: u64 = 0
+    for item in items {
+        if item.source is .File {
+            out.push(named[next].clone())
+            next += 1
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+/// Runs the unfinished items, or with `failed_only` just the failed ones. A held run is
+/// the same rows again, now allowed to overwrite.
+priv fn start(mut s: AppState, failed_only: bool, mut effects: Vec<Effect>) {
+    if s.phase != .Idle { return }
+    if s.pending() == 0 {
+        say(mut s, .Warn, if s.resolve { "No timeline clips to process." } else { "Add a video or image first." })
+        return
+    }
+    if s.outputs().is_empty() {
+        say(mut s, .Warn, "Turn on at least one output.")
+        return
+    }
+    if s.settings.out_dir.trim().is_empty() {
+        say(mut s, .Warn, "Choose an output folder.")
+        return
+    }
+    let held: Vec<u64> = []
+    if s.replace is .Some(asked) {
+        for id in asked.run { held.push(id) }
+    }
+    s.replace = .None
+    let jobs: Vec<Job> = []
+    let names = stems(s.items)
+    for i in 0..s.items.len() {
+        let wanted = if !held.is_empty() {
+            held.contains(s.items[i].id)
+        } else if failed_only {
+            s.items[i].status is .Failed
+        } else {
+            s.items[i].is_pending()
+        }
+        s.items[i].in_run = wanted
+        if !wanted { continue }
+        s.items[i].status = .Queued
+        jobs.push(Job { id: s.items[i].id, source: s.items[i].source.clone(), stem: names[i].clone() })
+    }
+    s.phase = .Running
+    say(mut s, .Info, "Starting the worker. The first run installs Python packages and downloads the model.")
+    effects.push(.Send { command: .Run { jobs, opts: run_options(s), skip_existing: s.settings.skip_existing, replace: !held.is_empty() } })
+}
+
+priv fn stage_text(stage: core.rpc.Stage) -> str {
+    match stage {
+        .LoadModel => "Loading the model...",
+        .Download => "Downloading the model...",
+        .Infer => "Cutting out...",
+        .Finalize => "Writing files...",
+    }
+}
+
+priv fn run_summary(s: AppState) -> Notice {
+    let done: u64 = 0
+    let failed: u64 = 0
+    let cancelled: u64 = 0
+    let skipped: u64 = 0
+    for item in s.items {
+        if !item.in_run { continue }
+        match item.status {
+            .Done => done += 1,
+            .Skipped => skipped += 1,
+            .Failed { .. } => failed += 1,
+            .Cancelled => cancelled += 1,
+            .Queued | .Probing | .Running { .. } => {},
+        }
+    }
+    if failed > 0 {
+        // The specific reason is more useful than a count.
+        for item in s.items {
+            if !item.in_run { continue }
+            if item.status is .Failed { why } {
+                let more = if failed > 1 { " (and ${failed - 1} more)" } else { "" }
+                return Notice { tone: .Bad, text: "${item.name}: $why$more" }
+            }
+        }
+    }
+    if cancelled > 0 { return Notice { tone: .Warn, text: "Cancelled. $done finished before that." } }
+    let noun = if done == 1 { "file" } else { "files" }
+    let note = if skipped > 0 { ". $skipped already existed." } else { "" }
+    Notice { tone: .Good, text: "Done. $done $noun written to ${s.settings.out_dir}$note" }
+}
+
+priv fn clip_item(id: u64, clip: core.resolve_flow.ClipSource) -> QueueItem {
+    let name = if clip.name.is_empty() { clip.item_id.clone() } else { clip.name.clone() }
+    let text = if clip.needs_render {
+        "Resolve will render this clip first"
+    } else {
+        "source frames ${clip.source_start} to ${clip.source_end}"
+    }
+    let total = if clip.source_end > clip.source_start { clip.source_end - clip.source_start } else { 0 }
+    QueueItem { id, name, total, info: .Known { text }, source: .Clip { clip: clip.clone() } }
+}
+
+/// Settles the rows a run never reached, then says how it went.
+priv fn run_ended(mut s: AppState, move end: RunEnd) {
+    s.phase = .Idle
+    let unfinished: Vec<u64> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if item.in_run && (item.status is .Queued || item.is_busy()) { unfinished.push(i) }
+    }
+    match move end {
+        .Finished => {
+            for i in unfinished { s.items[i].status = .Cancelled }
+            s.notice = run_summary(s)
+        },
+        .Imported { placed, refused } => {
+            for i in unfinished { s.items[i].status = .Cancelled }
+            let summary = run_summary(s)
+            if refused > 0 {
+                say(mut s, .Bad, "Resolve placed $placed and refused $refused. The files are in ${s.settings.out_dir}")
+            } else if summary.tone == .Good && placed > 0 {
+                say(mut s, .Good, "Placed $placed on the timeline, above the originals.")
+            } else {
+                s.notice = summary
+            }
+        },
+        .WouldReplace { ids } => {
+            let run: Vec<u64> = []
+            for i in 0..s.items.len() {
+                if s.items[i].in_run { run.push(s.items[i].id) }
+                s.items[i].in_run = false
+            }
+            let noun = if ids.len() == 1 { "file has" } else { "files have" }
+            say(mut s, .Warn, "${ids.len()} $noun outputs already. Replace them, or turn on Skip if outputs exist.")
+            s.replace = .Some(Replace { run, replaced: ids.clone() })
+        },
+        .Failed { why } => {
+            for i in unfinished { s.items[i].status = .Failed { why: why.clone() } }
+            say(mut s, .Bad, why)
+        },
+    }
+}
+
+priv fn on_event(mut s: AppState, move event: Event, mut effects: Vec<Effect>) {
+    match move event {
+        .Picked { paths } => {
+            if paths.is_empty() { say(mut s, .Warn, "No videos or images in that folder.") }
+            add_paths(mut s, paths.clone(), mut effects)
+        },
+        .SearchDone { seq, results } => gui.hub_results(mut s, seq, results),
+        .SearchFailed { seq, reason } => gui.hub_search_failed(mut s, seq, reason),
+        .Inspected { model } => gui.hub_inspected(mut s, model.clone()),
+        .InspectFailed { repo, reason } => gui.hub_inspect_failed(mut s, repo, reason),
+        .Models { models, selected } => {
+            let want = if selected.is_empty() { s.model().id.clone() } else { selected.clone() }
+            s.models = models.clone()
+            s.settings.model = 0
+            for i in 0..s.models.len() {
+                if s.models[i].id == want { s.settings.model = i }
+            }
+            if !selected.is_empty() {
+                gui.hub_added(mut s)
+                say(mut s, .Good, "Added ${s.model().name}. It downloads on the first run.")
+            }
+        },
+        .SaveFailed { reason } => {
+            gui.hub_save_failed(mut s)
+            say(mut s, .Bad, reason)
+        },
+        .FolderPicked { path } => s.settings.out_dir = path.clone(),
+        .DialogFailed { reason } => say(mut s, .Warn, reason),
+        .Probed { id, detail, frames } => if index_of(s, id) is .Some(i) {
+            s.items[i].info = .Known { text: detail.clone() }
+            s.items[i].total = frames
+        },
+        .ProbeFailed { id, reason } => if index_of(s, id) is .Some(i) {
+            s.items[i].info = .Unreadable { reason: reason.clone() }
+            say(mut s, .Bad, reason)
+        },
+        .Probing { id } => if index_of(s, id) is .Some(i) { s.items[i].status = .Probing },
+        .Running { id } => if index_of(s, id) is .Some(i) { s.items[i].status = .Running { stage: .None, done: 0, fps: 0.0 } },
+        .Progress { id, phase, done, total, fps } => if index_of(s, id) is .Some(i) {
+            let stage: Option<core.rpc.Stage> = .None
+            let rate = 0.0
+            if s.items[i].status is .Running { stage: before, fps: last } {
+                stage = before
+                rate = last
+            }
+            if stage != .Some(phase) && s.phase == .Running { say(mut s, .Info, stage_text(phase)) }
+            if phase == core.rpc.Stage.Infer && total > 0 { s.items[i].total = total }
+            s.items[i].status = .Running { stage: .Some(phase), done, fps: if fps > 0.0 { fps } else { rate } }
+        },
+        .Ended { id, report } => if index_of(s, id) is .Some(i) {
+            match report.status {
+                .Done => s.items[i].status = .Done,
+                .Skipped => s.items[i].status = .Skipped,
+                .Failed => {
+                    let why: str = (report.error ?? "failed without a reason").clone()
+                    say(mut s, .Bad, why)
+                    s.items[i].status = .Failed { why }
+                },
+                .Cancelled | .NotRun => s.items[i].status = .Cancelled,
+            }
+        },
+        .Rendering { done } => if s.phase == .Running { say(mut s, .Info, "Resolve is rendering the clips it has to, $done so far...") },
+        .Log { level, message } => {
+            let tone: Tone = if level == "error" { .Bad } else if level == "warn" { .Warn } else { .Info }
+            say(mut s, tone, message)
+        },
+        .Clips { timeline, clips } => {
+            s.timeline = timeline.clone()
+            s.items = []
+            s.replace = .None
+            for clip in clips {
+                let id = s.next_id
+                s.next_id += 1
+                s.items.push(clip_item(id, clip))
+            }
+            let noun = if clips.len() == 1 { "clip" } else { "clips" }
+            say(mut s, .Info, "${clips.len()} $noun from $timeline.")
+        },
+        .ResolveFailed { message } => say(mut s, .Bad, message),
+        .RunEnded { end } => run_ended(mut s, move end),
+    }
+}
+
+/// Applies `msg` to `s` and returns what has to happen outside.
+pub fn update(mut s: AppState, move msg: Msg) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    // Any other click or keystroke may change what the held run would write.
+    if !(msg is .Tick || msg is .Worker || msg is .Start) { s.replace = .None }
+    match move msg {
+        .AddFiles => effects.push(.Send { command: .PickFiles }),
+        .SetPathDraft { text } => s.path_draft = text.clone(),
+        .AddPath => {
+            let paths: Vec<str> = [s.path_draft.clone()]
+            add_paths(mut s, paths, mut effects)
+            s.path_draft = ""
+        },
+        .RemoveItem { id } => without(mut s, { item => item.id != id || (item.in_run && item.is_busy()) }),
+        .ClearFinished => without(mut s, { item => !item.is_finished() }),
+        .Refresh => if s.resolve && s.phase == .Idle {
+            say(mut s, .Info, "Reading the Resolve timeline...")
+            effects.push(.Send { command: .ListClips })
+        },
+        .SetModel { index } => if index < s.models.len() { s.settings.model = index },
+        .SetPrompt { text } => s.settings.prompt = text.clone(),
+        .ToggleOutput { kind } => match kind {
+            .ProRes4444 => s.settings.prores = !s.settings.prores,
+            .PngSeq => s.settings.png = !s.settings.png,
+            .Matte => s.settings.matte = !s.settings.matte,
+        },
+        .SetDevice { device } => s.settings.device = device,
+        .StepBatch { up } => {
+            if up && s.settings.batch < MAX_BATCH { s.settings.batch += 1 }
+            if !up && s.settings.batch > 1 { s.settings.batch -= 1 }
+        },
+        .ToggleHalf => s.settings.half = !s.settings.half,
+        .ToggleRefine => s.settings.refine = !s.settings.refine,
+        .SetSmooth { hundredths } => s.settings.smooth = std.num.min(hundredths, MAX_SMOOTH),
+        .SetOutDir { text } => s.settings.out_dir = text.clone(),
+        .BrowseOutDir => effects.push(.Send { command: .PickFolder }),
+        .RevealOutDir => effects.push(.Send { command: .Reveal { path: s.settings.out_dir.clone() } }),
+        .Start => start(mut s, false, mut effects),
+        .RetryFailed => start(mut s, true, mut effects),
+        .AddFolder => effects.push(.Send { command: .PickSourceFolder { recursive: s.settings.recursive } }),
+        .ToggleRecursive => s.settings.recursive = !s.settings.recursive,
+        .ToggleSkipExisting => s.settings.skip_existing = !s.settings.skip_existing,
+        .OpenHub => gui.hub_open(mut s, mut effects),
+        .CloseHub => s.hub.open = false,
+        .SetHubQuery { text } => gui.hub_type(mut s, text),
+        .ToggleShowAll => gui.hub_toggle_all(mut s, mut effects),
+        .AskAdd { repo } => gui.hub_ask(mut s, repo, mut effects),
+        .ConfirmAdd => gui.hub_confirm(mut s, mut effects),
+        .BackToResults => s.hub.confirm = .None,
+        .RemoveModel { id } => if s.phase == .Idle { effects.push(.Send { command: .DeleteModel { id: id.clone() } }) },
+        .Cancel => if s.phase == .Running {
+            s.phase = .Cancelling
+            say(mut s, .Warn, "Cancelling...")
+            effects.push(.CancelRun)
+        },
+        // The shell also drains the job's events on each tick and feeds them back as `Worker`.
+        .Tick => gui.hub_tick(mut s, mut effects),
+        .Quit => {
+            if s.phase != .Idle { effects.push(.CancelRun) }
+            effects.push(.Quit)
+        },
+        .Worker { event } => on_event(mut s, move event, mut effects),
+    }
+    effects
+}

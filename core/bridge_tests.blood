@@ -1,0 +1,173 @@
+namespace core.bridge
+
+priv fn b64(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+priv fn count(hay: str, needle: str) -> u64 {
+    hay.split(needle).len() - 1
+}
+
+/// The strings Lua would concatenate from a multi-line chunk.
+priv fn rebuilt(chunk: str, eq: str) -> str {
+    let out = ""
+    for line in chunk.lines() {
+        let open = "[$eq["
+        let close = "]$eq],"
+        if line.starts_with(open) && line.ends_with(close) { out.push(line[open.len()..line.len() - close.len()]) }
+    }
+    out
+}
+
+test "long bracket level avoids every close in the body" {
+    assert request_chunk("42", "{\"a\":1}") == "return { id = \"42\", body = [=[{\"a\":1}]=] }\n"
+    assert request_chunk("1", "x]]y").contains("[=[x]]y]=]")
+    assert request_chunk("2", "a]=]b").contains("[==[a]=]b]==]")
+    assert request_chunk("3", "a]=]b]==]c").contains("[===[a]=]b]==]c]===]")
+}
+
+test "long bodies split into short lines on character boundaries" {
+    let body = ""
+    for _ in 0..15_000 { body.push("日本語äöü") }
+    let chunk = request_chunk("7", body)
+    assert chunk.starts_with("return { id = \"7\", body = table.concat({\n")
+    assert chunk.ends_with("\n}) }\n")
+    for line in chunk.lines() { assert line.len() <= 60_000 + 8 }
+    assert chunk.lines().len() > 3
+    assert rebuilt(chunk, "=") == body
+}
+
+test "a body at the limit stays on one line" {
+    let body = ""
+    for _ in 0..60_000 { body.push("x") }
+    assert count(request_chunk("1", body), "\n") == 1
+}
+
+test "no piece ends in a false close" {
+    let body = ""
+    for _ in 0..59_998 { body.push("x") }
+    body.push("]=")
+    for _ in 0..100 { body.push("y") }
+    let chunk = request_chunk("1", body)
+    assert !chunk.contains("]=]=]")
+    assert rebuilt(chunk, "=") == body
+}
+
+test "request body carries func beside the params" {
+    assert request_body("Ping", "{}") == "{\"func\":\"Ping\"}"
+    assert request_body("GetClipSources", "{\"item_ids\":[\"a\"]}") == "{\"func\":\"GetClipSources\",\"item_ids\":[\"a\"]}"
+}
+
+test "reply parsing" {
+    let good = "7:${b64("{\"ok\":true}")}\n"
+    assert parse_reply(good, "7") == .Some("{\"ok\":true}")
+    assert parse_reply(good, "8").is_none()
+    assert parse_reply("7:%%%not-base64", "7").is_none()
+    assert parse_reply("7:${b64("hello")}", "7").is_none()
+    // Cut at a base64 quantum: it still decodes, the JSON check has to catch it.
+    let whole = b64("{\"ok\":true,\"n\":12345}")
+    assert parse_reply("7:${whole[..12]}", "7").is_none()
+}
+
+test "ANSI bytes from Resolve are read as Windows-1252, UTF-8 is left alone" {
+    assert decode_text(b"caf\xE9 \x80") == "café €"
+    let utf8 = std.bytes.of_str("café 日本")
+    assert decode_text(utf8.view_of()) == "café 日本"
+}
+
+priv fn join3(a: str, b: str, c: str) -> str {
+    std.path.join(std.path.join(a, b), c)
+}
+
+test "an ASCII profile keeps the mailbox in its data dir" {
+    let data = std.path.join("C:/Users/ann", "com.autonobg")
+    assert mailbox_dir_in(.Windows, data, .Some("C:/X"), .Some("C:/ProgramData"), "ann") == std.path.join(data, "resolve-bridge")
+    assert mailbox_dir_in(.MacOs, "/Users/Zoë/com.autonobg", .None, .None, "Zoë") == std.path.join("/Users/Zoë/com.autonobg", "resolve-bridge")
+}
+
+test "a non-ASCII Windows profile uses its 8.3 path, else a folder of its own" {
+    let data = "C:/Users/Zoë/com.autonobg"
+    let short = mailbox_dir_in(.Windows, data, .Some("C:/Users/ZO~1/AppData/Local"), .Some("C:/ProgramData"), "Zoë")
+    assert short == join3("C:/Users/ZO~1/AppData/Local", "com.autonobg", "resolve-bridge")
+    let zoe = mailbox_dir_in(.Windows, data, .None, .Some("C:/ProgramData"), "Zoë")
+    assert zoe.starts_with(std.path.join("C:/ProgramData", "com.autonobg")) && zoe.ends_with("resolve-bridge")
+    // A short path that is still not ASCII is no use to Lua.
+    assert mailbox_dir_in(.Windows, data, .Some("C:/Users/Zoë"), .Some("C:/ProgramData"), "Zoë") == zoe
+    assert mailbox_dir_in(.Windows, data, .None, .Some("C:/ProgramData"), "zoë") == zoe
+    assert mailbox_dir_in(.Windows, data, .None, .Some("C:/ProgramData"), "René") != zoe
+}
+
+priv fn write_reply(name: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.write_text(core.join("/box", name), text)
+}
+
+priv fn post_and_wait(ack: Option<str>, response_json: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { BridgeError } {
+    let b = Bridge { dir: "/box" }
+    let id = post(mut b, "Ping", "{}")?
+    if ack is .Some(a) { write_reply("ack.txt", "$a\n") }
+    if response_json is .Some(j) { write_reply("response.txt", "$id:${b64(j)}\n") }
+    wait_reply(b, id, "Ping", std.time.millis(10_000))?
+}
+
+/// Posts, lets the "script" write its reply files, then waits.
+priv fn exchange(ack: Option<str>, response_json: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { post_and_wait(ack, response_json)? } catch { e => e.message() }
+}
+
+test "request is written and the reply returned" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = Bridge { dir: "/box" }
+        let id = post(mut b, "Ping", "{}")?
+        // The counter, then the process id, all digits.
+        let pid = "${std.os.current_pid()}"
+        assert id == "1$pid"
+        assert std.sys.Fs.read_text(core.join("/box", "request.lua"))? == "return { id = \"1$pid\", body = [=[{\"func\":\"Ping\"}]=] }\n"
+        std.sys.write_text(core.join("/box", "response.txt"), "$id:${b64("{\"ok\":true}")}")?
+        assert wait_reply(b, id, "Ping", std.time.millis(10_000))? == "{\"ok\":true}"
+        assert post(mut b, "Ping", "{}")? == "2$pid"
+    }
+}
+
+test "no ack means the script is not running, after two seconds" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert exchange(.None, .None) == BridgeError.NotRunning.message()
+        assert std.sys.Clock.now() == 2_000_000_000
+    }
+}
+
+test "acked but silent runs to the timeout" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert exchange(.Some("1${std.os.current_pid()}:"), .None) == "Resolve did not finish Ping in time"
+        assert std.sys.Clock.now() == 10_000_000_000
+    }
+}
+
+test "a handler error surfaces its message" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert exchange(.Some("1${std.os.current_pid()}:"), .Some("{\"error\":true,\"message\":\"unknown function\",\"func\":\"Ping\"}")) == "Resolve Ping failed: unknown function"
+    }
+}
+
+test "call removes its request file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = Bridge { dir: "/box" }
+        assert (try call(mut b, "Ping", "{}", std.time.millis(10_000))).is_err()
+        assert !std.sys.Fs.exists(core.join("/box", "request.lua"))?
+    }
+}
+
+test "a mailbox another process holds is left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/box")?
+        let held = std.sys.Fs.lock_path(core.join("/box", "bridge"))?
+        let b = Bridge { dir: "/box" }
+        let outcome = try { call(mut b, "Ping", "{}", std.time.millis(500))? } catch { e => e.message() }
+        held.release()
+        assert outcome == BridgeError.Busy { func: "Ping" }.message()
+        assert !std.sys.Fs.exists(core.join("/box", "request.lua"))?
+        // Free again: the call goes out, and finds no script.
+        let again = try { call(mut b, "Ping", "{}", std.time.millis(10_000))? } catch { e => e.message() }
+        assert again == BridgeError.NotRunning.message()
+    }
+}

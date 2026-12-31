@@ -1,0 +1,86 @@
+/// Renders the documentation site into `site/dist`. Run `blood run site.main` from the repo root.
+namespace site
+
+priv const OUT: str = "site/dist"
+priv const IMAGES: str = "site/static/img"
+
+pub struct BuildError {
+    reason: str,
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail BuildError { reason: "cannot read $path (run from the repo root)" },
+        std.Malformed { .. } => fail BuildError { reason: "$path is not UTF-8" },
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { BuildError } {
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => fail BuildError { reason: "cannot write $path" },
+    }
+}
+
+/// Copies every file in `from` into `to`, and returns their site URLs, `img/<name>`.
+pub fn copy_images(from: str, to: str) -> Vec<str> needs { std.sys.Fs } fails { BuildError } {
+    let names: Vec<str> = []
+    try {
+        std.sys.Fs.make_dir_all(to)?
+        for entry in std.sys.Fs.list(from)? {
+            let bytes = std.sys.Fs.read(std.path.join(from, entry.name))?
+            std.sys.Fs.write_atomic(std.path.join(to, entry.name), bytes.view_of())?
+            names.push("img/${entry.name}")
+        }
+    } catch {
+        std.sys.IoError { .. } => fail BuildError { reason: "cannot copy $from to $to" },
+    }
+    names
+}
+
+/// Reads the Markdown, writes every page and asset, and fails on a broken local link.
+pub fn build() -> u64 needs { std.sys.Fs } fails { BuildError } {
+    let pages = site.pages()
+    let style = read("site/static/style.css")?
+    let files: Vec<site.File> = []
+    for page in pages {
+        let body = site.render_markdown(read(page.source)?)
+        files.push(site.File {
+            name: "${page.slug}.html",
+            text: site.layout(page.title, site.nav(pages, page.slug), body, site.STYLE_LINK),
+        })
+    }
+    // GitHub Pages serves 404.html under any missing path, so its styles are inline.
+    files.push(site.File {
+        name: "404.html",
+        text: site.layout("Page not found", site.nav(pages, ""), site.render_markdown(site.NOT_FOUND), "<style>\n$style</style>"),
+    })
+    files.push(site.File { name: "style.css", text: style.clone() })
+    files.push(site.File { name: ".nojekyll", text: "" })
+
+    let images = copy_images(IMAGES, std.path.join(OUT, "img"))?
+
+    let broken = site.broken_links(files, images)
+    if !broken.is_empty() {
+        fail BuildError { reason: "broken links:\n  ${std.text.join(broken, "\n  ")}" }
+    }
+    try { std.sys.Fs.make_dir_all(OUT)? } catch {
+        std.sys.IoError { .. } => fail BuildError { reason: "cannot create $OUT" },
+    }
+    for file in files { write(std.path.join(OUT, file.name), file.text)? }
+    files.len() + images.len()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let count = build()?
+            std.sys.Stdio.eprintln("site: wrote $count files to $OUT")
+            0
+        } catch {
+            BuildError { reason } => {
+                std.sys.Stdio.eprintln("site: $reason")
+                1
+            },
+        }
+    }
+}

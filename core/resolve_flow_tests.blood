@@ -1,0 +1,142 @@
+namespace core.resolve_flow
+
+priv fn clip(id: str, path: str, start: u64, end: u64, needs_render: bool) -> ClipSource {
+    ClipSource { item_id: id.clone(), name: "$id.mp4", file_path: path.clone(), source_start: start, source_end: end, needs_render, reason: .None }
+}
+
+test "only selected items are processed" {
+    let info = std.json.decode<TimelineInfo>(r#"{"project":"p","fps":"23.976","items":[{"item_id":"a","name":"x","selected":false},{"item_id":"b","name":"y","track":1,"selected":true}]}"#)?
+    assert selected_ids(info) == ["b"]
+}
+
+test "our own results are not sources, by track name or item name" {
+    let info = std.json.decode<TimelineInfo>(r#"{"tracks":[{"index":1,"name":"Video 1"},{"index":2,"name":"auto-nobg cutout"},{"index":3,"name":"auto-nobg matte"}],"items":[
+        {"item_id":"src","name":"clip.mp4","track":1},
+        {"item_id":"moved","name":"renamed by the user","track":2},
+        {"item_id":"m","name":"anything","track":3},
+        {"item_id":"mov","name":"clip_nobg.mov","track":1},
+        {"item_id":"matte","name":"Clip_MATTE.MOV","track":1},
+        {"item_id":"bare","name":"v1.2_nobg","track":1},
+        {"item_id":"seq","name":"clip_nobg_[000000-000023].png","track":1},
+        {"item_id":"keep","name":"nobg_intro_take.mov","track":1}]}"#)?
+    let ids: Vec<str> = []
+    for item in source_items(info) { ids.push(item.item_id.clone()) }
+    assert ids == ["src", "keep"]
+}
+
+test "clips needing a render are picked out" {
+    let clips: Vec<ClipSource> = [clip("a", "C:/a.mp4", 0, 10, false), clip("b", "", 0, 0, true)]
+    assert needing_render(clips) == ["b"]
+}
+
+test "a direct clip uses its source range" {
+    let got = source_for(clip("a", "C:/a.mp4", 120, 360, false), [])
+    let .Ok(source) = got else {
+        assert false
+        return
+    }
+    assert source.0 == "C:/a.mp4"
+    assert source.1 == .Some(.{ start: 120, end: 360 })
+}
+
+test "a rendered clip uses the whole render" {
+    let renders: Vec<Render> = [.{ item_id: "b", path: .Some("C:/r/b.mov"), ok: true, error: .None }]
+    let .Ok(source) = source_for(clip("b", "C:/orig.mp4", 5, 9, true), renders) else {
+        assert false
+        return
+    }
+    assert source.0 == "C:/r/b.mov"
+    assert source.1.is_none()
+}
+
+priv fn why(c: ClipSource, renders: Vec<Render>) -> str {
+    match source_for(c, renders) {
+        .Ok(_) => "usable",
+        .Err(e) => e.clone(),
+    }
+}
+
+test "unusable clips say why" {
+    let failed: Vec<Render> = [.{ item_id: "b", path: .None, ok: false, error: .Some("disk full") }]
+    assert why(clip("b", "", 0, 0, true), failed) == "disk full"
+    assert why(clip("b", "", 0, 0, true), []) == "Resolve did not render it"
+    assert why(clip("a", "", 0, 10, false), []) == "it has no media file"
+    assert why(clip("a", "C:/a.mp4", 10, 10, false), []) == "its source range is empty"
+}
+
+priv fn finished(is_image: bool) -> core.pipeline.Finished {
+    core.pipeline.Finished {
+        job_id: "j1",
+        input: "in",
+        outputs: [.{ kind: .ProRes4444, path: "o.mov" }, .{ kind: .PngSeq, path: "o_%06d.png" }],
+        frames: 240,
+        is_image,
+        elapsed_s: 1.0,
+        fps: 1.0,
+    }
+}
+
+test "png sequences import with their frame numbers, movies without" {
+    let entries = import_entries("a", finished(false))
+    let json = std.json.encode(ImportRequest { results: entries })
+    assert json == "{\"results\":[{\"item_id\":\"a\",\"kind\":\"prores4444\",\"path\":\"o.mov\"},{\"item_id\":\"a\",\"kind\":\"png_seq\",\"path\":\"o_%06d.png\",\"start_index\":0,\"end_index\":239}],\"bin\":\"auto-nobg\",\"placement\":\"track_above\"}"
+}
+
+test "a still image has no sequence numbers" {
+    assert !std.json.encode(ImportRequest { results: import_entries("a", finished(true)) }).contains("start_index")
+}
+
+test "render progress decodes integer percentages" {
+    let p = std.json.decode<RenderProgress>(r#"{"active":true,"progress":42,"status":"Rendering","done":false,"renders":[]}"#)?
+    assert !p.done && p.progress == .Some(42.0)
+}
+
+priv fn chosen(target: Target) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let bridge = core.bridge.Bridge { dir: "/box" }
+    try { std.text.join(find_targets(mut bridge, target)?.ids, ",") } catch { e => e.message() }
+}
+
+/// Answers the next `GetTimelineInfo` before it is sent: ids count up from 1 while the
+/// test clock stands at 0.
+priv fn answer(json: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/box") catch { std.sys.IoError { .. } => assert false }
+    let bytes = std.bytes.of_str(json)
+    let reply = "1${std.os.current_pid()}:${std.enc.base64_str(bytes.view_of(), .Standard)}"
+    std.sys.write_text(core.join("/box", "response.txt"), reply) catch { std.sys.IoError { .. } => assert false }
+}
+
+const UNDER_A_CUTOUT: str = r#"{"timeline":"Edit 1","tracks":[{"index":2,"name":"auto-nobg cutout"}],"items":[
+    {"item_id":"src","name":"clip.mp4","track":1,"selected":false},
+    {"item_id":"cut","name":"clip_nobg.mov","track":2,"selected":true}]}"#
+
+test "the playhead never picks one of our own cutouts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        answer(UNDER_A_CUTOUT)
+        assert chosen(.Playhead).starts_with("no source clip is selected")
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        answer(UNDER_A_CUTOUT)
+        assert chosen(.All) == "src"
+    }
+}
+
+test "no script listening is reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert chosen(.Items { ids: [] }).starts_with("item_ids is empty")
+        assert std.sys.Clock.now() == 0
+        assert chosen(.Playhead) == core.bridge.BridgeError.NotRunning.message()
+    }
+}
+
+test "each run gets its own default output folder, named for the timeline" {
+    assert core.session.resolve_out_dir("d", "Edit 1: v2", 5) == core.join(core.join("d", "resolve-out"), "Edit 1_ v2_5")
+    assert core.session.resolve_out_dir("d", "", 5) == core.join(core.join("d", "resolve-out"), "timeline_5")
+}
+
+test "clips become batch items with their range, or say why they cannot run" {
+    let clips: Vec<ClipSource> = [clip("a", "C:/a.mp4", 2, 9, false), clip("b", "", 0, 0, false)]
+    let plan = plan_clips(clips, [], core.job.JobOptions { model_id: "m", formats: [.Matte], out_dir: "o" })
+    assert plan.pending() == 1 && plan.items.len() == 2
+    assert plan.items[0].input == "C:/a.mp4" && plan.items[0].stem == "a" && plan.items[0].range == .Some(.{ start: 2, end: 9 })
+    assert plan.items[1].action is .Reject { .. }
+}

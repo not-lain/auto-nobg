@@ -1,0 +1,145 @@
+/// JSON-RPC 2.0 framing for the worker protocol (docs/protocol.md).
+namespace core.rpc
+
+/// The error kinds of docs/protocol.md, as the worker's `ErrorKind` spells them.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ErrorKind {
+    @std.Json(rename: "PARSE_ERROR")
+    ParseError,
+    @std.Json(rename: "BAD_REQUEST")
+    BadRequest,
+    @std.Json(rename: "METHOD_NOT_FOUND")
+    MethodNotFound,
+    @std.Json(rename: "MODEL_GATED")
+    ModelGated,
+    @std.Json(rename: "MODEL_UNKNOWN")
+    ModelUnknown,
+    @std.Json(rename: "DOWNLOAD_FAILED")
+    DownloadFailed,
+    @std.Json(rename: "FFMPEG_FAILED")
+    FfmpegFailed,
+    @std.Json(rename: "OOM")
+    Oom,
+    @std.Json(rename: "CANCELLED")
+    Cancelled,
+    @std.Json(rename: "BUSY")
+    Busy,
+    @std.Json(rename: "INTERNAL")
+    Internal,
+}
+
+/// The wire spelling, such as `MODEL_GATED`.
+pub fn ErrorKind.name(k: ErrorKind) -> str {
+    let quoted = std.json.encode(k)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// The `stage` of a `progress` notification.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Stage {
+    @std.Json(rename: "load_model")
+    LoadModel,
+    @std.Json(rename: "download")
+    Download,
+    @std.Json(rename: "infer")
+    Infer,
+    @std.Json(rename: "finalize")
+    Finalize,
+}
+
+/// The wire spelling, such as `load_model`.
+pub fn Stage.name(s: Stage) -> str {
+    let quoted = std.json.encode(s)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// A `progress` notification.
+pub struct Progress {
+    job_id: str,
+    phase: Stage,
+    done: u64,
+    total: Option<u64>,
+    fps: Option<f64>,
+}
+
+/// An error answer.
+pub struct RemoteError {
+    id: u64,
+    code: i64,
+    kind: ErrorKind,
+    message: str,
+    detail: str,
+}
+
+/// One line from the worker.
+pub enum Incoming {
+    Result { id: u64, json: str },
+    Error { error: RemoteError },
+    Progress { progress: Progress },
+    Log { level: str, message: str },
+    Malformed { line: str },
+}
+
+/// One request line, newline included. `params_json` must be a JSON object on one line.
+pub fn encode_request(id: u64, method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params_json}\n"
+}
+
+/// A kind this app does not know counts as `Internal`.
+priv fn error_kind(text: str) -> ErrorKind {
+    try { std.json.decode<ErrorKind>(std.json.encode(text))? } catch { std.json.Bad { .. } => .Internal }
+}
+
+priv fn decode(line: str) -> Incoming fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    // Reject trailing junk and non-objects up front.
+    let _ = std.json.Doc.parse(line)?
+    if root.opt_str("method")? is .Some(method) {
+        let p = root.field("params")?
+        if method == "progress" {
+            let stage = p.field("stage")?.as_str()?
+            return .Progress { progress: .{
+                job_id: p.field("job_id")?.as_str()?,
+                phase: std.json.decode<Stage>(std.json.encode(stage))?,
+                done: p.field("done")?.as_u64()?,
+                total: p.opt_u64("total")?,
+                fps: p.opt_f64("fps")?,
+            } }
+        }
+        if method == "log" {
+            return .Log { level: p.field("level")?.as_str()?, message: p.field("message")?.as_str()? }
+        }
+        return .Malformed { line: line.clone() }
+    }
+    if root.get_field("error")? is .Some(e) {
+        let kind = "INTERNAL"
+        let detail = ""
+        if e.get_field("data")? is .Some(data) {
+            kind = data.str_or("kind", "INTERNAL")?
+            detail = data.str_or("detail", "")?
+        }
+        return .Error { error: .{
+            // A parse error is answered with `id: null`.
+            id: root.opt_u64("id")? ?? 0,
+            code: e.field("code")?.as_i64()?,
+            kind: error_kind(kind),
+            message: e.field("message")?.as_str()?,
+            detail,
+        } }
+    }
+    let id = root.field("id")?.as_u64()?
+    let raw = root.field("result")?.raw()?
+    let json = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => return .Malformed { line: line.clone() },
+    }
+    .Result { id, json }
+}
+
+/// Classifies one line. Anything that is not a protocol message is `Malformed`.
+pub fn decode_line(line: str) -> Incoming {
+    let text = line.trim()
+    try { decode(text)? } catch {
+        std.json.Bad { .. } => .Malformed { line: text.clone() },
+    }
+}

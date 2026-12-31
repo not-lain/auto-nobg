@@ -1,0 +1,132 @@
+namespace tools.bundle_lua
+
+// Builds resolve/AutoNobg.bundled.lua. Resolve's sandbox has no require or
+// loadfile, so the installed script carries every module as a long string.
+// Run from the repo root: `blood run tools.bundle_lua.main [-- --check]`.
+
+const MODULE_DIR: str = "resolve/modules"
+const TEMPLATE_PATH: str = "resolve/AutoNobg.lua"
+const BUNDLE_PATH: str = "resolve/AutoNobg.bundled.lua"
+const MODULES_TOKEN: str = "__AUTONOBG_MODULE_BUNDLE__"
+const MAILBOX_TOKEN: str = "__AUTONOBG_MAILBOX_DIR__"
+
+pub struct Module {
+    pub name: str
+    pub source: str
+}
+
+/// A placeholder that must appear exactly once in the bundle does not.
+@derive(std.Show)
+pub struct Placeholder {
+    pub token: str
+    pub count: u64
+}
+
+/// Lua source with LF line endings, so the bundle does not depend on how git
+/// checked the files out.
+pub fn lf(text: str) -> str {
+    text.replace("\r\n", "\n")
+}
+
+/// `source` as a Lua long string, at the lowest level it cannot close early.
+/// Lua drops the newline after the opening bracket, so the text stays exact.
+pub fn long_string(source: str) -> str {
+    let eq = "="
+    // A source ending in "]=" would also close early, against the bracket behind it.
+    loop {
+        if !source.contains("]$eq]") && !source.ends_with("]$eq") {
+            break
+        }
+        eq.push("=")
+    }
+    "[$eq[\n$source]$eq]"
+}
+
+fn module_table(modules: [Module]) -> str {
+    let out = "{\n"
+    for m in modules {
+        let text = long_string(m.source)
+        out.push("[\"${m.name}\"] = $text,\n")
+    }
+    out.push("}")
+    out
+}
+
+fn expect_once(text: str, token: str) fails { Placeholder } {
+    let count = text.split(token).len() - 1
+    if count != 1 {
+        fail Placeholder { token: token.clone(), count }
+    }
+}
+
+/// The template with the modules inlined. The mailbox placeholder stays for the
+/// installer, and must survive exactly once.
+pub fn bundle(template: str, modules: [Module]) -> str fails { Placeholder } {
+    expect_once(template, MODULES_TOKEN)?
+    let out = template.replace(MODULES_TOKEN, module_table(modules))
+    expect_once(out, MAILBOX_TOKEN)?
+    out
+}
+
+fn read_modules() -> Vec<Module> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(MODULE_DIR)? {
+        if entry.name.ends_with(".lua") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let modules: Vec<Module> = []
+    for name in names {
+        let source = lf(std.sys.Fs.read_text("$MODULE_DIR/$name")?)
+        modules.push(Module { name: name.replace(".lua", ""), source })
+    }
+    modules
+}
+
+fn run(check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError,
+    std.Malformed,
+    Placeholder,
+} {
+    let template = lf(std.sys.Fs.read_text(TEMPLATE_PATH)?)
+    let built = bundle(template, read_modules()?)?
+    if !check {
+        std.sys.write_text(BUNDLE_PATH, built)?
+        std.sys.Stdio.eprintln("wrote $BUNDLE_PATH")
+        return 0
+    }
+    if std.sys.Fs.exists(BUNDLE_PATH)? && lf(std.sys.Fs.read_text(BUNDLE_PATH)?) == built {
+        std.sys.Stdio.eprintln("$BUNDLE_PATH is up to date")
+        return 0
+    }
+    std.sys.Stdio.eprintln("$BUNDLE_PATH is stale: run `blood run tools.bundle_lua.main`")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let check = args.len() == 1 && args[0] == "--check"
+        if args.len() > 0 && !check {
+            std.sys.Stdio.eprintln("usage: bundle_lua [--check]")
+            return 2
+        }
+        try {
+            run(check)?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bundle_lua: cannot read or write $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bundle_lua: a Lua file is not valid UTF-8")
+                1
+            }
+            Placeholder { token, count } => {
+                std.sys.Stdio.eprintln("bundle_lua: expected $token once, found $count")
+                1
+            }
+        }
+    }
+}

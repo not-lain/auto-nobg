@@ -1,0 +1,33 @@
+namespace tools.bundle_lua
+
+test "long string uses the lowest level the source cannot close" {
+    assert long_string("print(1)") == "[=[\nprint(1)]=]"
+    assert long_string("a ]=] b") == "[==[\na ]=] b]==]"
+    assert long_string("a ]=] ]==] b") == "[===[\na ]=] ]==] b]===]"
+}
+
+test "long string skips a level the source end would close" {
+    assert long_string("x = t[i]=") == "[==[\nx = t[i]=]==]"
+}
+
+test "bundle inlines modules and keeps the mailbox placeholder" {
+    let modules = [Module { name: "a", source: "return 1" }]
+    let out = bundle("m=__AUTONOBG_MAILBOX_DIR__ t=__AUTONOBG_MODULE_BUNDLE__", modules)?
+    assert out == "m=__AUTONOBG_MAILBOX_DIR__ t={\n[\"a\"] = [=[\nreturn 1]=],\n}"
+}
+
+test "bundle rejects a module that repeats the mailbox placeholder" {
+    let modules = [Module { name: "a", source: "-- __AUTONOBG_MAILBOX_DIR__" }]
+    let template = "m=__AUTONOBG_MAILBOX_DIR__ t=__AUTONOBG_MODULE_BUNDLE__"
+    let count = try {
+        let _ = bundle(template, modules)?
+        1u64
+    } catch {
+        Placeholder { count, .. } => count
+    }
+    assert count == 2
+}
+
+test "line endings are normalized" {
+    assert lf("a\r\nb\n") == "a\nb\n"
+}

@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28" # must match `toolchain` in workspace.blood
+  BUNDLE_ENTRY: tools.bundle_lua.main
+
+jobs:
+  worker:
+    name: worker (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # No Intel macOS leg: the worker needs torch>=2.11, and PyTorch ships no
+        # x86_64 macOS wheels after 2.2.2, so `uv sync` cannot succeed there.
+        os: [ubuntu-latest, macos-15, windows-latest]
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+          cache-dependency-glob: worker/uv.lock
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        # Not pinned: Homebrew cannot install an arbitrary formula version.
+        run: brew install ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --version 9.1.0 -y --no-progress
+      - run: uv sync --extra cpu --frozen
+      - run: uv run --no-sync ruff check
+      - run: uv run --no-sync ruff format --check
+      - run: uv run --no-sync pyright
+      - run: uv run --no-sync pytest -m "not slow"
+
+  lua:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y luajit
+      - name: Syntax check
+        run: |
+          set -euo pipefail
+          find resolve -name '*.lua' -print0 | while IFS= read -r -d '' f; do
+            echo "$f"
+            luajit -bl "$f" >/dev/null
+          done
+      - run: luajit resolve/tests/mock_resolve_test.lua
+
+  blood:
+    name: blood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Blood on Windows is experimental upstream.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, experimental: false }
+          - { os: macos-15, experimental: false }
+          - { os: windows-latest, experimental: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      # core/ tests drive a fake worker with `python`, and uv covers hosts without it.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          python-version: "3.13"
+          activate-environment: true
+          enable-cache: false
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood build app.main -o dist/autonobg
+      - run: blood run "$BUNDLE_ENTRY" -- --check
+        shell: bash
+
+  e2e:
+    needs: [blood, worker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          enable-cache: true
+          cache-dependency-glob: worker/uv.lock
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Build autonobg
+        run: |
+          blood pkg fetch
+          blood build app.main -o dist/autonobg
+      - name: Sync worker
+        run: uv sync --extra cpu --frozen
+        working-directory: worker
+      - name: Remove the background from a test clip
+        run: |
+          set -euo pipefail
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=duration=1:size=320x240:rate=24 -pix_fmt yuv420p t.mp4
+          AUTONOBG_ALLOW_FAKE=1 AUTONOBG_RESOURCE_DIR="$PWD" ./dist/autonobg run t.mp4 -o out --model fake --format mov,png,matte
+      - name: Check the outputs
+        run: |
+          set -euo pipefail
+          probe() { ffprobe -v error -select_streams v:0 -count_frames -show_entries "stream=$1" -of default=nw=1:nk=1 "$2"; }
+          # ProRes 4444 is encoded from yuva444p10le, but newer ffmpeg decoders report 12-bit.
+          pix="$(probe pix_fmt out/t_nobg.mov)"
+          frames="$(probe nb_read_frames out/t_nobg.mov)"
+          echo "pix_fmt=$pix frames=$frames"
+          case "$pix" in yuva444p10le|yuva444p12le) ;; *) echo "unexpected pix_fmt $pix"; exit 1 ;; esac
+          test "$frames" = 24
+          test -s out/t_matte.mov
+          test "$(find out/t_nobg_png -name '*.png' | wc -l)" -eq 24

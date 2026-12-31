@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "default": "feynobg",
+  "models": [
+    {
+      "id": "feynobg",
+      "name": "FeyNobg",
+      "hf_repo": "feyninc/FeyNobg",
+      "loader": "auto",
+      "gated": false,
+      "resolution": 1024,
+      "prompts": false,
+      "params": "0.3B",
+      "license": "Apache-2.0",
+      "description": "Strongest general background removal and matting model. Start here."
+    },
+    {
+      "id": "sam3",
+      "name": "SAM3",
+      "hf_repo": "facebook/sam3",
+      "loader": "sam3",
+      "gated": true,
+      "resolution": 1008,
+      "prompts": true,
+      "params": "0.84B",
+      "license": "SAM License",
+      "description": "Text-promptable cutouts (\"the dog\"). Softer edges. Gated: accept the license on Hugging Face and set HF_TOKEN."
+    },
+    {
+      "id": "fake",
+      "name": "Fake (tests only)",
+      "hf_repo": "",
+      "loader": "fake",
+      "gated": false,
+      "resolution": 0,
+      "prompts": false,
+      "params": "0",
+      "license": "n/a",
+      "description": "Luma-threshold matte with no download. Only accepted when AUTONOBG_ALLOW_FAKE=1.",
+      "hidden": true
+    }
+  ]
+}

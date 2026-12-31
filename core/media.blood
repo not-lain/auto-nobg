@@ -1,0 +1,190 @@
+/// What ffprobe says about an input, and the shell that asks it.
+namespace core.media
+
+/// The facts the pipeline needs about one input file.
+@derive(Show)
+pub struct MediaInfo {
+    width: u64,
+    height: u64,
+    fps: core.frames.Rational,
+    frames: u64,
+    duration_s: f64,
+    has_audio: bool,
+    pix_fmt: str,
+    is_image: bool,
+    /// The frame rate varies, so decoding conforms it to `fps`.
+    vfr: bool = false,
+    /// HD video with no colour matrix tag: players read it as BT.709, ffmpeg would not.
+    untagged_hd: bool = false,
+}
+
+/// Why an input could not be probed.
+pub struct ProbeError {
+    path: str,
+    reason: str,
+}
+
+pub fn ProbeError.message(e: ProbeError) -> str {
+    "${e.path}: ${e.reason}"
+}
+
+@derive(std.Json)
+priv struct Probe {
+    streams: Vec<Stream> = [],
+    format: Option<Format>,
+}
+
+@derive(std.Json)
+priv struct Format {
+    format_name: str = "",
+    duration: str = "",
+}
+
+@derive(std.Json)
+priv struct SideData {
+    rotation: Option<f64>,
+}
+
+@derive(std.Json)
+priv struct Disposition {
+    attached_pic: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Stream {
+    codec_type: str = "",
+    codec_name: str = "",
+    width: u64 = 0,
+    height: u64 = 0,
+    pix_fmt: str = "",
+    color_space: str = "",
+    r_frame_rate: str = "",
+    avg_frame_rate: str = "",
+    nb_frames: str = "",
+    duration: str = "",
+    side_data_list: Vec<SideData> = [],
+    disposition: Option<Disposition>,
+}
+
+priv fn is_still_format(format_name: str, codec_name: str, frames: u64) -> bool {
+    if format_name == "image2" || format_name.ends_with("_pipe") { return true }
+    frames <= 1 && (codec_name == "png" || codec_name == "mjpeg" || codec_name == "webp")
+}
+
+priv fn micros(seconds: str) -> u64 {
+    let s: f64 = std.num.parse_f64(seconds) ?? 0.0
+    if s > 0.0 { (s * 1_000_000.0 + 0.5).to_u64() } else { 0 }
+}
+
+priv fn rate(text: str) -> Option<core.frames.Rational> {
+    try { .Some(core.frames.Rational.parse(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn quarter_turned(s: Stream) -> bool {
+    for d in s.side_data_list {
+        if d.rotation is .Some(r) {
+            if r == 90.0 || r == -90.0 || r == 270.0 || r == -270.0 { return true }
+        }
+    }
+    false
+}
+
+/// Variable rate: the nominal and average rates differ by more than 0.1%.
+priv fn differs(a: core.frames.Rational, b: core.frames.Rational) -> bool {
+    let x = a.num * b.den
+    let y = b.num * a.den
+    let gap = if x > y { x - y } else { y - x }
+    gap * 1000 > y
+}
+
+priv fn info_of(p: Probe, path: str) -> MediaInfo fails { ProbeError } {
+    let format_name = ""
+    let format_duration = ""
+    if p.format is .Some(f) {
+        format_name = f.format_name.clone()
+        format_duration = f.duration.clone()
+    }
+    let video: Option<u64> = .None
+    let has_audio = false
+    for i in 0..p.streams.len() {
+        let s = p.streams[i]
+        if s.codec_type == "audio" { has_audio = true }
+        let cover = if s.disposition is .Some(d) { d.attached_pic != 0 } else { false }
+        if video.is_none() && s.codec_type == "video" && !cover { video = .Some(i) }
+    }
+    let .Some(at) = video else { fail ProbeError { path: path.clone(), reason: "no video stream" } }
+    let s = p.streams[at]
+    if s.width == 0 || s.height == 0 {
+        fail ProbeError { path: path.clone(), reason: "video stream has no size" }
+    }
+    let turned = quarter_turned(s)
+    let width = if turned { s.height } else { s.width }
+    let height = if turned { s.width } else { s.height }
+    let counted: u64 = std.num.parse_u64(s.nb_frames) ?? 0
+    if is_still_format(format_name, s.codec_name, counted) {
+        return MediaInfo {
+            width,
+            height,
+            fps: core.frames.Rational { num: 25, den: 1 },
+            frames: 1,
+            duration_s: 0.0,
+            has_audio: false,
+            pix_fmt: s.pix_fmt.clone(),
+            is_image: true,
+        }
+    }
+    let nominal = rate(s.r_frame_rate)
+    let average = rate(s.avg_frame_rate)
+    let vfr = if nominal is .Some(n) {
+        if average is .Some(a) { differs(n, a) } else { false }
+    } else {
+        false
+    }
+    let fps: Option<core.frames.Rational> = if vfr { average } else if nominal.is_some() { nominal } else { average }
+    let .Some(fps) = fps else { fail ProbeError { path: path.clone(), reason: "no frame rate" } }
+    let duration_micros = if micros(s.duration) > 0 { micros(s.duration) } else { micros(format_duration) }
+    let frames = if counted > 0 && !vfr { counted } else { core.frames.frames_in_micros(duration_micros, fps) }
+    if frames == 0 { fail ProbeError { path: path.clone(), reason: "no frames" } }
+    MediaInfo {
+        width,
+        height,
+        fps,
+        frames,
+        duration_s: duration_micros.to_f64() / 1_000_000.0,
+        has_audio,
+        pix_fmt: s.pix_fmt.clone(),
+        is_image: false,
+        vfr,
+        untagged_hd: height >= 720 && s.pix_fmt.starts_with("yuv") && (s.color_space == "" || s.color_space == "unknown"),
+    }
+}
+
+/// Reads `ffprobe -print_format json -show_streams -show_format` output for `path`.
+pub fn parse_ffprobe(json: str, path: str) -> MediaInfo fails { ProbeError } {
+    let p: Probe = try {
+        std.json.decode<Probe>(json)?
+    } catch {
+        std.json.Bad { .. } => fail ProbeError { path: path.clone(), reason: "unreadable ffprobe output" },
+    }
+    info_of(p, path)?
+}
+
+/// The ffprobe command line for `path`.
+pub fn probe_argv(ffprobe: str, path: str) -> Vec<str> {
+    [ffprobe.clone(), "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path.clone()]
+}
+
+/// Runs ffprobe on `path`.
+pub fn probe(ffprobe: str, path: str) -> MediaInfo needs { std.sys.Process } fails { ProbeError } {
+    let argv = probe_argv(ffprobe, path)
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let json = try {
+        std.sys.Process.run(cmd)?.stdout
+    } catch {
+        std.sys.IoError { .. } => fail ProbeError { path: path.clone(), reason: "could not run ffprobe at $ffprobe" },
+        // ffprobe starts its message with the path, which the error already names.
+        std.sys.Nonzero { output } => fail ProbeError { path: path.clone(), reason: output.stderr.trim().replace("$path: ", "") },
+    }
+    parse_ffprobe(json, path)?
+}

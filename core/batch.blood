@@ -1,0 +1,694 @@
+/// Many inputs on one worker: expanding files, folders and globs, deciding what to
+/// skip, running the rest, and the summary. The CLI and the MCP server both use it.
+namespace core.batch
+
+pub const VIDEO_EXTENSIONS: str = "mp4 mov m4v mkv avi webm mxf mts m2ts ts mpg mpeg wmv flv gif"
+pub const IMAGE_EXTENSIONS: str = "png jpg jpeg webp bmp tif tiff"
+
+priv fn extension(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 { return "" }
+    std.text.ascii_lower_str(parts[parts.len() - 1])
+}
+
+pub fn is_image_name(name: str) -> bool {
+    IMAGE_EXTENSIONS.split(" ").contains(extension(name))
+}
+
+/// A video or image by its extension: what a folder contributes.
+pub fn is_media_name(name: str) -> bool {
+    is_image_name(name) || VIDEO_EXTENSIONS.split(" ").contains(extension(name))
+}
+
+pub fn is_glob(text: str) -> bool {
+    text.contains("*") || text.contains("?") || text.contains("[")
+}
+
+priv fn code_points(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// Whether the class opening at `p[at]` holds `c`, and the index after its `]`.
+/// `.None` when it never closes, so the `[` is an ordinary character.
+priv fn class_match(p: Vec<u32>, at: u64, c: u32) -> Option<(bool, u64)> {
+    let i = at + 1
+    let negated = i < p.len() && (p[i] == 33 || p[i] == 94)
+    if negated { i += 1 }
+    let found = false
+    let first = true
+    while i < p.len() {
+        // `]` right after the opening is a member, not the end.
+        if p[i] == 93 && !first { return .Some((found != negated, i + 1)) }
+        first = false
+        if i + 2 < p.len() && p[i + 1] == 45 && p[i + 2] != 93 {
+            if c >= p[i] && c <= p[i + 2] { found = true }
+            i += 3
+        } else {
+            if c == p[i] { found = true }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Matches one path component against `*`, `?` and `[..]`.
+pub fn glob_match(pattern: str, name: str) -> bool {
+    let p = code_points(pattern)
+    let n = code_points(name)
+    let pi: u64 = 0
+    let ni: u64 = 0
+    // Where to resume after the last `*`, taking one more character each time.
+    let star: Option<(u64, u64)> = .None
+    while ni < n.len() {
+        let next: Option<u64> = .None
+        if pi < p.len() {
+            if p[pi] == 42 {
+                star = .Some((pi + 1, ni))
+                pi += 1
+                continue
+            }
+            if p[pi] == 91 && class_match(p, pi, n[ni]) is .Some(hit) {
+                if hit.0 { next = .Some(hit.1) }
+            } else if p[pi] == 63 || p[pi] == n[ni] {
+                next = .Some(pi + 1)
+            }
+        }
+        if next is .Some(to) {
+            pi = to
+            ni += 1
+        } else {
+            let .Some(back) = star else { return false }
+            pi = back.0
+            ni = back.1 + 1
+            star = .Some((back.0, back.1 + 1))
+        }
+    }
+    while pi < p.len() && p[pi] == 42 { pi += 1 }
+    pi == p.len()
+}
+
+/// `path` as compared for identity: one separator, and without case where the file
+/// system ignores it.
+priv fn key_of(path: str, fold: bool) -> str {
+    let slashed = std.path.normalize(path.replace("\\", "/"))
+    if fold { std.text.ascii_lower_str(slashed) } else { slashed }
+}
+
+priv fn folds() -> bool {
+    !(std.os.target() is .Linux)
+}
+
+/// What one folder listing contributes: the media files, and the folders below it.
+pub struct Listing {
+    files: Vec<str>,
+    folders: Vec<str>,
+}
+
+/// Sorts the entries of `dir` into inputs and folders to descend into. Hidden entries
+/// and linked folders are left out, and so is what a run into `out_dir` wrote.
+pub fn sort_listing(dir: str, entries: Vec<std.sys.DirEntry>, out_dir: str) -> Listing {
+    let out = key_of(out_dir, folds())
+    let inside_out = key_of(dir, folds()) == out
+    let files: Vec<str> = []
+    let folders: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") || core.ffmpeg.is_partial_name(e.name) { continue }
+        let path = core.join(dir, e.name)
+        if e.kind is .Dir {
+            if key_of(path, folds()) == out { continue }
+            if inside_out && core.ffmpeg.is_output_name(e.name, true) { continue }
+            folders.push(path)
+        } else if is_media_name(e.name) {
+            if inside_out && core.ffmpeg.is_output_name(e.name, false) { continue }
+            files.push(path)
+        }
+    }
+    Listing { files, folders }
+}
+
+/// One thing an argument turned into.
+pub enum Found {
+    Input { path: str },
+    /// The argument, or a folder under it, that gave nothing to process.
+    Missing { path: str, reason: str },
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let kind = std.sys.Fs.stat(path)?.kind
+        // A link is what it points to, which `stat` does not follow.
+        if kind is .Symlink {
+            if entries_of(path).is_some() { return .Some(.Dir) }
+            return .Some(.File)
+        }
+        .Some(kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn entries_of(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn walk(dir: str, recursive: bool, out_dir: str, mut found: Vec<Found>) needs { std.sys.Fs } {
+    let .Some(entries) = entries_of(dir) else {
+        found.push(.Missing { path: dir.clone(), reason: "cannot read this folder" })
+        return
+    }
+    let listing = sort_listing(dir, entries, out_dir)
+    for file in listing.files { found.push(.Input { path: file.clone() }) }
+    if recursive {
+        for folder in listing.folders { walk(folder, recursive, out_dir, mut found) }
+    }
+}
+
+/// `dir` and every folder below it, hidden ones aside.
+priv fn folders_under(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    out.push(dir.clone())
+    let .Some(entries) = entries_of(dir) else { return }
+    for e in entries {
+        if e.kind is .Dir && !e.hidden && !e.name.starts_with(".") { folders_under(core.join(dir, e.name), mut out) }
+    }
+}
+
+/// The existing paths an absolute pattern names, one component at a time.
+priv fn glob_paths(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    if !is_glob(pattern) {
+        return if kind_of(pattern).is_some() { [pattern.clone()] } else { [] }
+    }
+    let .Some(parent) = core.parent(pattern) else { return [] }
+    let name = core.file_name(pattern)
+    let out: Vec<str> = []
+    for dir in glob_paths(parent) {
+        if name == "**" {
+            folders_under(dir, mut out)
+            continue
+        }
+        if !is_glob(name) {
+            let path = core.join(dir, name)
+            if kind_of(path).is_some() { out.push(path) }
+            continue
+        }
+        let .Some(entries) = entries_of(dir) else { continue }
+        for e in entries {
+            if (e.hidden || e.name.starts_with(".")) && !name.starts_with(".") { continue }
+            let hit = if folds() {
+                glob_match(std.text.ascii_lower_str(name), std.text.ascii_lower_str(e.name))
+            } else {
+                glob_match(name, e.name)
+            }
+            if hit { out.push(core.join(dir, e.name)) }
+        }
+    }
+    out
+}
+
+/// `path` made absolute against `cwd`, with the host's separators.
+pub fn absolute(cwd: str, path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let full = if std.path.is_abs_in(flavor, path) { path.clone() } else { std.path.join_in(flavor, cwd, path) }
+    std.path.normalize_in(flavor, full)
+}
+
+priv fn expand_one(path: str, recursive: bool, out_dir: str, mut found: Vec<Found>) needs { std.sys.Fs } {
+    let before = found.len()
+    // A file that exists under the literal name wins: `[1]` is common in file names.
+    if kind_of(path) is .Some(kind) {
+        if kind is .Dir {
+            walk(path, recursive, out_dir, mut found)
+            if found.len() == before { found.push(.Missing { path: path.clone(), reason: "no videos or images in this folder" }) }
+        } else {
+            found.push(.Input { path: path.clone() })
+        }
+        return
+    }
+    if !is_glob(path) {
+        found.push(.Missing { path: path.clone(), reason: "file not found" })
+        return
+    }
+    for hit in glob_paths(path) {
+        if kind_of(hit) is .Some(.Dir) {
+            walk(hit, recursive, out_dir, mut found)
+        } else if is_media_name(hit) && !core.ffmpeg.is_partial_name(core.file_name(hit)) {
+            let own = key_of(core.parent(hit) ?? ".", folds()) == key_of(out_dir, folds()) && core.ffmpeg.is_output_name(core.file_name(hit), false)
+            if !own { found.push(.Input { path: hit.clone() }) }
+        }
+    }
+    if found.len() == before { found.push(.Missing { path: path.clone(), reason: "no videos or images match" }) }
+}
+
+/// Turns files, folders and globs into inputs, in argument order, each file once.
+/// `args` and `out_dir` are absolute.
+pub fn expand(args: Vec<str>, recursive: bool, out_dir: str) -> Vec<Found> needs { std.sys.Fs } {
+    let found: Vec<Found> = []
+    for arg in args { expand_one(arg, recursive, out_dir, mut found) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<Found> = []
+    for f in found {
+        match f {
+            .Input { path } => if seen.insert(key_of(path, folds())) { out.push(.Input { path: path.clone() }) },
+            .Missing { path, reason } => out.push(.Missing { path: path.clone(), reason: reason.clone() }),
+        }
+    }
+    out
+}
+
+/// One written file.
+@derive(std.Json)
+pub struct Output {
+    kind: core.ffmpeg.OutputKind,
+    path: str,
+}
+
+/// Frames ffprobe finds by reading the video stream. `-count_packets` only demuxes,
+/// `-count_frames` decodes it all.
+priv fn counted(ffprobe: str, path: str, how: str, field: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command(ffprobe)
+    for a in ["-v", "error", "-select_streams", "V:0", how.clone(), "-show_entries", "stream=$field", "-of", "csv=p=0", path.clone()] {
+        cmd.args.push(a.clone())
+    }
+    let out = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    try { .Some(std.num.parse_u64(out.trim())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+}
+
+priv fn probed(ffprobe: str, path: str) -> Option<core.media.MediaInfo> needs { std.sys.Process } {
+    try { .Some(core.media.probe(ffprobe, path)?) } catch { core.media.ProbeError { .. } => .None }
+}
+
+/// Whether `frames` is what a whole run over `input` writes. The probe of a source only
+/// estimates its length when the container has no count, so the stream is read. A
+/// variable rate is conformed on decode, so there one frame either way is accepted.
+priv fn whole(ffprobe: str, input: str, info: core.media.MediaInfo, frames: u64) -> bool needs { std.sys.Process } {
+    if info.is_image { return frames == 1 }
+    if info.vfr { return frames + 1 >= info.frames && frames <= info.frames + 1 }
+    if counted(ffprobe, input, "-count_packets", "nb_read_packets") == .Some(frames) { return true }
+    // An edit list hides packets from the decoder, so count what it really gives.
+    counted(ffprobe, input, "-count_frames", "nb_read_frames") == .Some(frames)
+}
+
+/// A PNG cut short has no closing `IEND` chunk, which ffprobe does not notice.
+priv fn whole_png(path: str) -> bool needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    let n = bytes.len()
+    n >= 8 && bytes[n - 8] == 'I' && bytes[n - 7] == 'E' && bytes[n - 6] == 'N' && bytes[n - 5] == 'D'
+}
+
+priv fn png_frame(out_dir: str, stem: str, n: u64) -> str {
+    let digits = "$n"
+    while digits.len() < 6 { digits = "0$digits" }
+    core.join(core.join(out_dir, "${stem}_nobg_png"), "${stem}_nobg_$digits.png")
+}
+
+/// Whether one output is there and complete.
+priv fn finished(
+    ffprobe: str,
+    out_dir: str,
+    input: str,
+    info: core.media.MediaInfo,
+    stem: str,
+    kind: core.ffmpeg.OutputKind,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let path = core.ffmpeg.output_path(out_dir, stem, kind, info.is_image)
+    if kind != core.ffmpeg.OutputKind.PngSeq {
+        // An interrupted .mov has no index and fails the probe.
+        let .Some(out) = probed(ffprobe, path) else { return false }
+        return whole(ffprobe, input, info, out.frames)
+    }
+    if info.is_image { return whole_png(path) }
+    let n: u64 = 0
+    while kind_of(png_frame(out_dir, stem, n)).is_some() { n += 1 }
+    n > 0 && whole_png(png_frame(out_dir, stem, n - 1)) && whole(ffprobe, input, info, n)
+}
+
+/// The outputs of an earlier run over `input`, when every one of `formats` is there and
+/// complete. `.None` means the input has to run (again).
+pub fn finished_outputs(
+    ffprobe: str,
+    out_dir: str,
+    input: str,
+    stem: str,
+    formats: Vec<core.ffmpeg.OutputKind>,
+) -> Option<Vec<Output>> needs { std.sys.Fs, std.sys.Process } {
+    if formats.is_empty() { return .None }
+    let .Some(info) = probed(ffprobe, input) else { return .None }
+    let outputs: Vec<Output> = []
+    for kind in formats {
+        if !finished(ffprobe, out_dir, input, info, stem, kind) { return .None }
+        outputs.push(.{ kind, path: core.ffmpeg.output_path(out_dir, stem, kind, info.is_image) })
+    }
+    .Some(outputs)
+}
+
+/// What the batch will do with one entry.
+pub enum Action {
+    Run,
+    Skip { outputs: Vec<Output> },
+    Reject { reason: str },
+}
+
+pub struct Item {
+    input: str,
+    stem: str,
+    action: Action,
+    /// The source frames to take, for a timeline clip.
+    range: Option<core.frames.SourceRange> = .None,
+}
+
+/// A batch ready to run.
+pub struct Plan {
+    opts: core.job.JobOptions,
+    items: Vec<Item>,
+}
+
+/// Why nothing at all was started.
+pub struct Refused {
+    message: str,
+}
+
+pub fn Refused.message(e: Refused) -> str {
+    e.message.clone()
+}
+
+/// Each input's output name, distinct even when two files share a name.
+pub fn stems_for(inputs: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for input in inputs { names.push(core.ffmpeg.stem_of(input)) }
+    core.ffmpeg.unique_stems(names)
+}
+
+/// The first input that a planned output would overwrite.
+pub fn clobbered_input(inputs: Vec<str>, stems: Vec<str>, out_dir: str, kinds: Vec<core.ffmpeg.OutputKind>) -> Option<str> {
+    let planned: Set<str> = Set.new()
+    for stem in stems {
+        for kind in kinds {
+            for is_image in [false, true] {
+                let _ = planned.insert(key_of(core.ffmpeg.output_path(out_dir, stem, kind, is_image), true))
+            }
+        }
+    }
+    for input in inputs {
+        if planned.contains(key_of(input, true)) { return .Some(input.clone()) }
+    }
+    .None
+}
+
+/// Names every input's outputs and decides what to skip. `stem`s are assigned over the
+/// whole batch, skipped inputs included, so a rerun names them the same. `skip_with` is
+/// the ffprobe that judges earlier outputs, or `.None` to redo everything.
+pub fn plan(found: Vec<Found>, move opts: core.job.JobOptions, skip_with: Option<str>) -> Plan needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let inputs: Vec<str> = []
+    for f in found {
+        if f is .Input { path } { inputs.push(path.clone()) }
+    }
+    plan_named(found, stems_for(inputs), move opts, skip_with)?
+}
+
+/// `plan` with the output names already chosen, one per `Found.Input` in order. For a
+/// caller that runs part of a longer queue and must not rename what it leaves out.
+pub fn plan_named(found: Vec<Found>, stems: Vec<str>, move opts: core.job.JobOptions, skip_with: Option<str>) -> Plan needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let inputs: Vec<str> = []
+    for f in found {
+        if f is .Input { path } { inputs.push(path.clone()) }
+    }
+    if clobbered_input(inputs, stems, opts.out_dir, opts.formats) is .Some(path) {
+        fail Refused { message: "an output would overwrite the input $path; choose another output folder" }
+    }
+    let items: Vec<Item> = []
+    let next: u64 = 0
+    for f in found {
+        match f {
+            .Missing { path, reason } => items.push(.{ input: path.clone(), stem: "", action: .Reject { reason: reason.clone() } }),
+            .Input { path } => {
+                let stem = stems[next].clone()
+                next += 1
+                let done: Option<Vec<Output>> = if skip_with is .Some(ffprobe) { finished_outputs(ffprobe, opts.out_dir, path, stem, opts.formats) } else { .None }
+                let action: Action = match move done {
+                    .Some(outputs) => .Skip { outputs },
+                    .None => .Run,
+                }
+                items.push(.{ input: path.clone(), stem, action })
+            },
+        }
+    }
+    Plan { opts, items }
+}
+
+/// How many inputs need the worker.
+pub fn Plan.pending(p: Plan) -> u64 {
+    let n: u64 = 0
+    for item in p.items {
+        if item.action is .Run { n += 1 }
+    }
+    n
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ItemStatus {
+    @std.Json(rename: "done")
+    Done,
+    @std.Json(rename: "skipped")
+    Skipped,
+    @std.Json(rename: "failed")
+    Failed,
+    @std.Json(rename: "cancelled")
+    Cancelled,
+    /// Left alone after a `fail_fast` stop.
+    @std.Json(rename: "not_run")
+    NotRun,
+}
+
+pub fn ItemStatus.name(s: ItemStatus) -> str {
+    match s {
+        .Done => "done",
+        .Skipped => "skipped",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .NotRun => "not run",
+    }
+}
+
+/// How one input ended. A skipped input lists the files that were already there.
+@derive(std.Json)
+pub struct ItemReport {
+    input: str,
+    status: ItemStatus,
+    outputs: Vec<Output> = [],
+    frames: u64 = 0,
+    elapsed_s: f64 = 0.0,
+    fps: f64 = 0.0,
+    error: Option<str> = .None,
+    /// The worker's kind for `error`, when the worker gave it.
+    @std.Json(omit_empty)
+    error_kind: Option<core.rpc.ErrorKind> = .None,
+}
+
+/// The whole batch.
+@derive(std.Json)
+pub struct Report {
+    model_id: str,
+    total: u64,
+    done: u64,
+    skipped: u64,
+    failed: u64,
+    cancelled: u64,
+    not_run: u64,
+    results: Vec<ItemReport>,
+}
+
+pub fn summarize(model_id: str, move results: Vec<ItemReport>) -> Report {
+    let done: u64 = 0
+    let skipped: u64 = 0
+    let failed: u64 = 0
+    let cancelled: u64 = 0
+    let not_run: u64 = 0
+    for r in results {
+        match r.status {
+            .Done => done += 1,
+            .Skipped => skipped += 1,
+            .Failed => failed += 1,
+            .Cancelled => cancelled += 1,
+            .NotRun => not_run += 1,
+        }
+    }
+    Report { model_id: model_id.clone(), total: results.len(), done, skipped, failed, cancelled, not_run, results }
+}
+
+/// 0 when every input was done or skipped, else 1.
+pub fn Report.exit_code(r: Report) -> u8 {
+    if r.done + r.skipped == r.total { 0 } else { 1 }
+}
+
+/// What the caller is told about item `index` of `count`.
+pub enum Event {
+    Status { status: core.pipeline.Status },
+    Finished { report: ItemReport },
+}
+
+pub struct Tick {
+    index: u64,
+    count: u64,
+    input: str,
+    event: Event,
+}
+
+priv fn ended(item: Item, status: ItemStatus, move error: Option<str>) -> ItemReport {
+    ItemReport { input: item.input.clone(), status, error }
+}
+
+/// The report of an item that needs no worker. `.None` for one to run.
+priv fn settled(item: Item) -> Option<ItemReport> {
+    match item.action {
+        .Run => .None,
+        .Skip { outputs } => {
+            let copy: Vec<Output> = []
+            for o in outputs { copy.push(.{ kind: o.kind, path: o.path.clone() }) }
+            .Some(ItemReport { input: item.input.clone(), status: .Skipped, outputs: copy })
+        },
+        .Reject { reason } => .Some(ended(item, .Failed, .Some(reason.clone()))),
+    }
+}
+
+priv fn done_report(finished: core.pipeline.Finished) -> ItemReport {
+    let outputs: Vec<Output> = []
+    for w in finished.outputs { outputs.push(.{ kind: w.kind, path: w.path.clone() }) }
+    ItemReport {
+        input: finished.input.clone(),
+        status: .Done,
+        outputs,
+        frames: finished.frames,
+        elapsed_s: finished.elapsed_s,
+        fps: finished.fps,
+    }
+}
+
+/// The report of a plan with nothing to run, so no worker is started for it.
+pub fn settle(plan: Plan, fail_fast: bool, on_event: Tick -> bool) -> Report {
+    let results: Vec<ItemReport> = []
+    for i in 0..plan.items.len() {
+        let item = plan.items[i]
+        let report = if fail_fast && any_failed(results) {
+            ended(item, .NotRun, .None)
+        } else if settled(item) is .Some(r) {
+            r.clone()
+        } else {
+            ended(item, .NotRun, .None)
+        }
+        let _ = on_event(finished_tick(plan, i, report))
+        results.push(report)
+    }
+    summarize(plan.opts.model_id, results)
+}
+
+priv fn any_failed(results: Vec<ItemReport>) -> bool {
+    for r in results {
+        if r.status == ItemStatus.Failed { return true }
+    }
+    false
+}
+
+priv fn finished_tick(plan: Plan, i: u64, report: ItemReport) -> Tick {
+    let item = plan.items[i]
+    Tick { index: i, count: plan.items.len(), input: item.input.clone(), event: .Finished { report: report.clone() } }
+}
+
+/// How far a run over a plan has got, kept across the workers it takes.
+pub struct Progressed {
+    /// One per item handled, in plan order.
+    results: Vec<ItemReport> = [],
+    /// Each job that ran to its end, by item index.
+    finished: Vec<(u64, core.pipeline.Finished)> = [],
+    cancelled: bool = false,
+}
+
+/// Records `report` for the next item. A true answer to it cancels the rest.
+priv fn record(mut run: Progressed, plan: Plan, move report: ItemReport, on_event: Tick -> bool) {
+    if on_event(finished_tick(plan, run.results.len(), report)) { run.cancelled = true }
+    run.results.push(report)
+}
+
+/// Fails every item left that needed the worker, when no worker can be had.
+pub fn abandon(plan: Plan, mut run: Progressed, reason: str, on_event: Tick -> bool) {
+    for i in run.results.len()..plan.items.len() {
+        let item = plan.items[i]
+        let report = if settled(item) is .Some(r) { r.clone() } else { ended(item, .Failed, .Some(reason.clone())) }
+        record(mut run, plan, report, on_event)
+    }
+}
+
+/// Runs item `i` as one job. Returns its report and whether the job took the worker down.
+priv fn run_item(
+    mut worker: core.worker.WorkerClient,
+    tools: core.pipeline.Tools,
+    plan: Plan,
+    i: u64,
+    mut run: Progressed,
+    on_event: Tick -> bool,
+) -> (ItemReport, bool) needs { std.sys.Process } {
+    let count = plan.items.len()
+    let item = plan.items[i]
+    let input = core.pipeline.Input { job_id: "j${i + 1}", path: item.input.clone(), stem: item.stem.clone(), range: item.range }
+    let asked = false
+    let outcome = try core.pipeline.run(mut worker, tools, plan.opts, input, { status =>
+        if on_event(Tick { index: i, count, input: item.input.clone(), event: .Status { status: status.clone() } }) { asked = true }
+        asked
+    })
+    if asked { run.cancelled = true }
+    match move outcome {
+        .Ok(done) => {
+            let report = done_report(done)
+            run.finished.push((i, move done))
+            (report, false)
+        },
+        .Err(failure) => {
+            if failure.state == core.job.JobState.Cancelled {
+                run.cancelled = true
+                (ended(item, .Cancelled, .None), failure.worker_gone())
+            } else {
+                let report = ended(item, .Failed, .Some(failure.message()))
+                report.error_kind = failure.kind()
+                (report, failure.worker_gone())
+            }
+        },
+    }
+}
+
+/// Runs the items `run` has no result for on one worker, carrying on after a failed item
+/// unless `fail_fast`. Returns early when a job took the worker down, so the caller can
+/// start another and call again. A true answer to a progress report cancels that job and
+/// the ones after it.
+pub fn run_on(
+    mut worker: core.worker.WorkerClient,
+    tools: core.pipeline.Tools,
+    plan: Plan,
+    fail_fast: bool,
+    mut run: Progressed,
+    on_event: Tick -> bool,
+) needs { std.sys.Process } {
+    let count = plan.items.len()
+    for i in run.results.len()..count {
+        let item = plan.items[i]
+        let (report, gone) = if run.cancelled {
+            (ended(item, .Cancelled, .None), false)
+        } else if fail_fast && any_failed(run.results) {
+            (ended(item, .NotRun, .None), false)
+        } else if settled(item) is .Some(r) {
+            (r.clone(), false)
+        } else {
+            run_item(mut worker, tools, plan, i, mut run, on_event)
+        }
+        record(mut run, plan, report, on_event)
+        if gone { return }
+    }
+}

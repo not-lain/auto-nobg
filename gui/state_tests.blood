@@ -1,0 +1,499 @@
+namespace gui.state_tests
+
+priv fn options(move inputs: Vec<str>, resolve: bool) -> gui.Options { gui.Options { resolve, inputs } }
+
+/// A window with `inputs` queued, probed as 24-frame clips.
+priv fn queued(move inputs: Vec<str>) -> gui.AppState {
+    let n = inputs.len()
+    let (s, _) = gui.init(options(move inputs, false), [], "/out", false)
+    for i in 0..n {
+        let _ = gui.update(mut s, .Worker { event: .Probed { id: i + 1, detail: "320x240", frames: 24 } })
+    }
+    s
+}
+
+priv fn event(mut s: gui.AppState, move e: gui.Event) { let _ = gui.update(mut s, .Worker { event: move e }) }
+
+priv fn ended(mut s: gui.AppState, id: u64, status: core.batch.ItemStatus) {
+    event(mut s, .Ended { id, report: .{ input: "", status } })
+}
+
+priv fn failed(mut s: gui.AppState, id: u64, message: str) {
+    event(mut s, .Ended { id, report: .{ input: "", status: .Failed, error: .Some(message.clone()) } })
+}
+
+priv fn finish(mut s: gui.AppState) { event(mut s, .RunEnded { end: .Finished }) }
+
+priv fn command_of(effects: Vec<gui.Effect>) -> str {
+    let out = ""
+    for effect in effects {
+        out.push(match effect {
+            .Send { command } => match command {
+                .Probe { .. } => "probe;",
+                .Run { .. } => "run;",
+                .ListClips => "list;",
+                .PickFiles => "pick-files;",
+                .PickFolder => "pick-folder;",
+                .Reveal { .. } => "reveal;",
+                .PickSourceFolder { recursive } => "pick-sources:$recursive;",
+                .Search { seq, query, only_compatible } => "search:$seq:$query:$only_compatible;",
+                .Inspect { repo } => "inspect:$repo;",
+                .SaveModel { model } => "save:${model.model_id};",
+                .DeleteModel { id } => "delete:$id;",
+            },
+            .CancelRun => "cancel;",
+            .Quit => "quit;",
+        })
+    }
+    out
+}
+
+/// The options of the run `effects` asks for, as the shared validator accepts them.
+priv fn run_of(effects: Vec<gui.Effect>) -> (u64, core.job.JobOptions) {
+    let manifest = core.models.Manifest { version: 1, default_id: "feynobg", models: [
+        .{ id: "feynobg", name: "FeyNobg" },
+        .{ id: "sam3", name: "SAM3", prompts: true },
+    ] }
+    for effect in effects {
+        if effect is .Send { command } {
+            if command is .Run { jobs, opts, .. } {
+                match move try core.job.Options.validate(opts, manifest, false) {
+                    .Ok(accepted) => return (jobs.len(), accepted),
+                    .Err(refused) => dbg(refused.message()),
+                }
+            }
+        }
+    }
+    assert false
+    (0, core.job.JobOptions { model_id: "", formats: [], out_dir: "" })
+}
+
+test "init queues the given files and asks for each to be probed" {
+    let (s, effects) = gui.init(options(["/a/one.mp4", "/a/two.mov"], false), [], "/out", false)
+    assert command_of(effects) == "probe;probe;"
+    assert s.items.len() == 2
+    assert s.items[0].name == "one.mp4" && s.items[1].id == 2
+    assert s.models.len() == 2
+}
+
+test "resolve mode starts by listing the timeline and ignores file arguments" {
+    let (s, effects) = gui.init(options(["/a/one.mp4"], true), [], "/out", false)
+    assert command_of(effects) == "list;"
+    assert s.items.is_empty()
+}
+
+test "adding paths trims quotes, skips blanks and repeats, and clears the draft" {
+    let s = queued([])
+    let _ = gui.update(mut s, .SetPathDraft { text: "  \"/a/my clip.mp4\"  " })
+    assert command_of(gui.update(mut s, .AddPath)) == "probe;"
+    assert s.path_draft == "" && s.items[0].name == "my clip.mp4"
+    let picked = gui.update(mut s, .Worker { event: .Picked { paths: ["/a/my clip.mp4", "", "/a/b.mp4"] } })
+    assert command_of(picked) == "probe;"
+    assert s.items.len() == 2
+}
+
+test "the dialog buttons only ask the shell" {
+    let s = queued([])
+    assert command_of(gui.update(mut s, .AddFiles)) == "pick-files;"
+    assert command_of(gui.update(mut s, .BrowseOutDir)) == "pick-folder;"
+    assert command_of(gui.update(mut s, .RevealOutDir)) == "reveal;"
+    event(mut s, .FolderPicked { path: "/elsewhere" })
+    assert s.settings.out_dir == "/elsewhere"
+    event(mut s, .DialogFailed { reason: "no dialog" })
+    assert s.notice.text == "no dialog" && s.notice.tone == .Warn
+}
+
+test "remove and clear finished drop rows" {
+    let s = queued(["/a.mp4", "/b.mp4", "/c.mp4"])
+    let _ = gui.update(mut s, .RemoveItem { id: 2 })
+    assert s.items.len() == 2 && s.items[1].id == 3
+    ended(mut s, 1, .Done)
+    let _ = gui.update(mut s, .ClearFinished)
+    assert s.items.len() == 1 && s.items[0].id == 3
+}
+
+test "settings messages change one choice each and stay in range" {
+    let s = queued([])
+    let _ = gui.update(mut s, .SetModel { index: 1 })
+    let _ = gui.update(mut s, .SetModel { index: 9 })
+    assert s.model().id == "sam3"
+    let _ = gui.update(mut s, .SetPrompt { text: "the dog" })
+    let _ = gui.update(mut s, .ToggleOutput { kind: .PngSeq })
+    let _ = gui.update(mut s, .ToggleOutput { kind: .Matte })
+    let _ = gui.update(mut s, .ToggleOutput { kind: .ProRes4444 })
+    assert s.outputs() == [.PngSeq, .Matte]
+    let _ = gui.update(mut s, .SetDevice { device: .Cpu })
+    assert s.settings.device == .Cpu
+    let _ = gui.update(mut s, .StepBatch { up: false })
+    assert s.settings.batch == 1
+    for _ in 0..20 { let _ = gui.update(mut s, .StepBatch { up: true }) }
+    assert s.settings.batch == 16
+    let _ = gui.update(mut s, .ToggleHalf)
+    let _ = gui.update(mut s, .ToggleRefine)
+    assert !s.settings.half && s.settings.refine
+    let _ = gui.update(mut s, .SetSmooth { hundredths: 500 })
+    assert s.settings.smooth == gui.MAX_SMOOTH
+    let _ = gui.update(mut s, .SetOutDir { text: "/x" })
+    assert s.settings.out_dir == "/x"
+}
+
+test "start sends every unfinished item with the chosen options" {
+    let s = queued(["/a.mp4", "/b.mp4"])
+    ended(mut s, 1, .Done)
+    let _ = gui.update(mut s, .SetSmooth { hundredths: 25 })
+    let _ = gui.update(mut s, .SetPrompt { text: "left over from another model" })
+    let (jobs, opts) = run_of(gui.update(mut s, .Start))
+    assert jobs == 1
+    assert opts.model_id == "feynobg" && opts.prompt.is_none() && opts.device == .Auto
+    assert opts.temporal_smooth == 0.25 && opts.out_dir == "/out"
+    assert s.phase == .Running && !s.items[0].in_run && s.items[1].in_run
+    assert !s.can_start()
+    assert command_of(gui.update(mut s, .Start)) == ""
+}
+
+test "a model that takes a prompt gets it trimmed, and runs without one" {
+    let s = queued(["/a.mp4"])
+    let _ = gui.update(mut s, .SetModel { index: 1 })
+    let _ = gui.update(mut s, .SetDevice { device: .Cpu })
+    let (_, plain) = run_of(gui.update(mut s, .Start))
+    assert plain.prompt.is_none() && plain.model_id == "sam3" && plain.device == .Cpu
+    finish(mut s)
+    let _ = gui.update(mut s, .SetPrompt { text: "  the dancer " })
+    let (_, opts) = run_of(gui.update(mut s, .Start))
+    assert opts.prompt == .Some("the dancer")
+}
+
+test "start refuses an empty queue, no outputs and no folder, and says why" {
+    let s = queued([])
+    assert command_of(gui.update(mut s, .Start)) == "" && s.notice.text.contains("Add a video")
+    let t = queued(["/a.mp4"])
+    let _ = gui.update(mut t, .ToggleOutput { kind: .ProRes4444 })
+    assert command_of(gui.update(mut t, .Start)) == "" && t.notice.text.contains("output")
+    let _ = gui.update(mut t, .ToggleOutput { kind: .Matte })
+    let _ = gui.update(mut t, .SetOutDir { text: "  " })
+    assert command_of(gui.update(mut t, .Start)) == "" && t.notice.text.contains("folder")
+}
+
+test "progress drives the row, the overall bar, fps and eta" {
+    let s = queued(["/a.mp4", "/b.mp4"])
+    let _ = gui.update(mut s, .Start)
+    event(mut s, .Running { id: 1 })
+    event(mut s, .Progress { id: 1, phase: .LoadModel, done: 0, total: 0, fps: 0.0 })
+    assert s.notice.text == "Loading the model..."
+    assert s.overall().fraction == 0.0 && s.overall().eta_s.is_none()
+    event(mut s, .Progress { id: 1, phase: .Infer, done: 12, total: 24, fps: 12.0 })
+    let o = s.overall()
+    assert o.fraction == 0.25 && o.done == 0 && o.jobs == 2 && o.fps == 12.0
+    // 12 frames left in this clip and 24 in the next, at 12 fps.
+    assert o.eta_s == .Some(3)
+}
+
+test "a long clip outweighs a short one in the overall bar" {
+    let s = queued(["/a.mp4", "/b.mp4"])
+    event(mut s, .Probed { id: 2, detail: "", frames: 72 })
+    let _ = gui.update(mut s, .Start)
+    ended(mut s, 1, .Done)
+    assert s.overall().fraction == 0.25
+}
+
+test "a finished run returns to idle and reports where the files went" {
+    let s = queued(["/a.mp4"])
+    let _ = gui.update(mut s, .Start)
+    event(mut s, .Running { id: 1 })
+    ended(mut s, 1, .Done)
+    finish(mut s)
+    assert s.phase == .Idle && s.items[0].status is .Done
+    assert s.notice.tone == .Good && s.notice.text == "Done. 1 file written to /out"
+    assert !s.can_start()
+}
+
+test "cancel asks once, locks the queue rows and ends every unfinished job as cancelled" {
+    let s = queued(["/a.mp4", "/b.mp4"])
+    let _ = gui.update(mut s, .Start)
+    event(mut s, .Running { id: 1 })
+    let _ = gui.update(mut s, .RemoveItem { id: 1 })
+    assert s.items.len() == 2
+    assert command_of(gui.update(mut s, .Cancel)) == "cancel;"
+    assert s.phase == .Cancelling
+    assert command_of(gui.update(mut s, .Cancel)) == ""
+    ended(mut s, 1, .Cancelled)
+    finish(mut s)
+    assert s.items[0].status is .Cancelled && s.items[1].status is .Cancelled
+    assert s.notice.tone == .Warn && s.notice.text.starts_with("Cancelled.")
+    // Cancelled jobs run again on the next Start.
+    let (jobs, _) = run_of(gui.update(mut s, .Start))
+    assert jobs == 2
+}
+
+priv fn why(s: gui.AppState, at: u64) -> str {
+    if s.items[at].status is .Failed { why: text } { return text.clone() }
+    ""
+}
+
+test "a failure shows the worker's own message on the row and below" {
+    let s = queued(["/a.mp4"])
+    let _ = gui.update(mut s, .Start)
+    let message = "MODEL_GATED: o/m is gated. Accept the license at https://huggingface.co/o/m and set HF_TOKEN."
+    failed(mut s, 1, message)
+    finish(mut s)
+    assert why(s, 0) == message
+    assert s.notice.tone == .Bad && s.notice.text == "a.mp4: $message"
+}
+
+test "a run that cannot happen fails every row it never reached" {
+    let s = queued(["/a.mp4", "/b.mp4"])
+    let _ = gui.update(mut s, .Start)
+    ended(mut s, 1, .Done)
+    event(mut s, .RunEnded { end: .Failed { why: "uv not found" } })
+    assert s.phase == .Idle && s.items[0].status is .Done && why(s, 1) == "uv not found"
+    assert s.notice.tone == .Bad && s.notice.text == "uv not found"
+}
+
+priv fn replacing(effects: Vec<gui.Effect>) -> (str, bool) {
+    for effect in effects {
+        if effect is .Send { command } {
+            if command is .Run { jobs, replace, .. } {
+                let out = ""
+                for job in jobs { out.push("${job.id};") }
+                return (out, replace)
+            }
+        }
+    }
+    ("", false)
+}
+
+test "a held run is confirmed by Start with the same rows" {
+    let s = queued(["/a.mp4", "/b.mp4", "/c.mp4"])
+    let _ = gui.update(mut s, .Start)
+    failed(mut s, 2, "bad")
+    ended(mut s, 1, .Done)
+    ended(mut s, 3, .Done)
+    finish(mut s)
+    assert replacing(gui.update(mut s, .RetryFailed)) == ("2;", false)
+    event(mut s, .RunEnded { end: .WouldReplace { ids: [2] } })
+    assert s.phase == .Idle && s.notice.tone == .Warn
+    let _ = gui.update(mut s, .Tick)
+    assert replacing(gui.update(mut s, .Start)) == ("2;", true)
+}
+
+test "changing anything drops the confirmation" {
+    let s = queued(["/a.mp4"])
+    let _ = gui.update(mut s, .Start)
+    event(mut s, .RunEnded { end: .WouldReplace { ids: [1] } })
+    let _ = gui.update(mut s, .ToggleOutput { kind: .PngSeq })
+    assert replacing(gui.update(mut s, .Start)) == ("1;", false)
+    event(mut s, .RunEnded { end: .WouldReplace { ids: [1] } })
+    // Files picked in a dialog arrive as an event, not a click.
+    event(mut s, .Picked { paths: ["/b.mp4"] })
+    assert replacing(gui.update(mut s, .Start)) == ("1;2;", false)
+}
+
+test "probe results and failures land on their row" {
+    let s = queued(["/a.mp4"])
+    assert s.items[0].info is .Known { text: "320x240" } && s.items[0].total == 24
+    event(mut s, .ProbeFailed { id: 1, reason: "no video stream" })
+    assert s.items[0].info is .Unreadable { reason: "no video stream" } && s.notice.tone == .Bad
+    event(mut s, .Probed { id: 77, detail: "gone", frames: 1 })
+    assert s.items.len() == 1
+}
+
+test "worker log lines show with their level" {
+    let s = queued([])
+    event(mut s, .Log { level: "warn", message: "CUDA unavailable" })
+    assert s.notice.tone == .Warn && s.notice.text == "CUDA unavailable"
+    event(mut s, .Log { level: "error", message: "boom" })
+    assert s.notice.tone == .Bad
+}
+
+priv fn clip(id: str, needs_render: bool) -> core.resolve_flow.ClipSource {
+    core.resolve_flow.ClipSource { item_id: id.clone(), name: "$id.mov", source_start: 10, source_end: 58, needs_render, reason: .None }
+}
+
+test "resolve clips replace the queue and reload only when idle" {
+    let (s, _) = gui.init(options([], true), [], "/out", false)
+    event(mut s, .Clips { timeline: "Edit 1", clips: [clip("a", false), clip("b", true)] })
+    assert s.timeline == "Edit 1" && s.items.len() == 2 && s.items[0].total == 48
+    assert command_of(gui.update(mut s, .Refresh)) == "list;"
+    let _ = gui.update(mut s, .Start)
+    assert command_of(gui.update(mut s, .Refresh)) == ""
+    event(mut s, .Rendering { done: 1 })
+    assert s.notice.text.contains("rendering")
+    ended(mut s, 1, .Done)
+    ended(mut s, 2, .Done)
+    event(mut s, .RunEnded { end: .Imported { placed: 2, refused: 0 } })
+    assert s.notice.text.contains("Placed 2") && s.notice.tone == .Good
+}
+
+test "what Resolve refused or could not do stays in the last line" {
+    let (s, _) = gui.init(options([], true), [], "/out", false)
+    event(mut s, .Clips { timeline: "Edit 1", clips: [clip("a", false), clip("b", false)] })
+    let _ = gui.update(mut s, .Start)
+    ended(mut s, 1, .Done)
+    ended(mut s, 2, .Done)
+    event(mut s, .RunEnded { end: .Imported { placed: 1, refused: 1 } })
+    assert s.notice.tone == .Bad && s.notice.text.contains("refused 1")
+    let _ = gui.update(mut s, .ClearFinished)
+    event(mut s, .Clips { timeline: "Edit 1", clips: [clip("a", false), clip("b", false)] })
+    let _ = gui.update(mut s, .Start)
+    ended(mut s, 3, .Done)
+    failed(mut s, 4, "it has no media file")
+    event(mut s, .RunEnded { end: .Imported { placed: 1, refused: 0 } })
+    assert s.notice.tone == .Bad && s.notice.text.contains("it has no media file")
+}
+
+test "tick changes nothing and quit cancels a run first" {
+    let s = queued(["/a.mp4"])
+    assert command_of(gui.update(mut s, .Tick)) == ""
+    assert command_of(gui.update(mut s, .Quit)) == "quit;"
+    let _ = gui.update(mut s, .Start)
+    assert command_of(gui.update(mut s, .Quit)) == "cancel;quit;"
+}
+
+priv fn jobs_of(effects: Vec<gui.Effect>) -> (str, bool) {
+    for effect in effects {
+        if effect is .Send { command } {
+            if command is .Run { jobs, skip_existing, .. } {
+                let out = ""
+                for job in jobs { out.push("${job.id}=${job.stem};") }
+                return (out, skip_existing)
+            }
+        }
+    }
+    ("", false)
+}
+
+test "output names are distinct without case and keep their number on a re-run" {
+    let s = queued(["/a/clip.mp4", "/b/Clip.mov"])
+    ended(mut s, 1, .Done)
+    assert jobs_of(gui.update(mut s, .Start)) == ("2=Clip_2;", false)
+}
+
+test "add folder asks for the folder with the recursive choice" {
+    let s = queued([])
+    assert command_of(gui.update(mut s, .AddFolder)) == "pick-sources:false;"
+    let _ = gui.update(mut s, .ToggleRecursive)
+    assert command_of(gui.update(mut s, .AddFolder)) == "pick-sources:true;"
+    event(mut s, .Picked { paths: [] })
+    assert s.notice.tone == .Warn
+}
+
+test "a failure does not stop the batch, and retry runs only the failed ones" {
+    let s = queued(["/a.mp4", "/b.mp4", "/c.mp4"])
+    let _ = gui.update(mut s, .Start)
+    failed(mut s, 1, "FFMPEG_FAILED: bad")
+    ended(mut s, 2, .Done)
+    assert s.phase == .Running
+    let o = s.overall()
+    assert o.done == 1 && o.failed == 1 && o.jobs == 3
+    failed(mut s, 3, "OOM: x")
+    finish(mut s)
+    assert s.notice.text.ends_with("(and 1 more)")
+    assert command_of(gui.update(mut s, .RetryFailed)) == "run;"
+    assert s.items[0].status is .Queued && s.items[1].status is .Done && !s.items[1].in_run && s.items[2].in_run
+    assert command_of(gui.update(mut s, .RetryFailed)) == ""
+}
+
+test "skipped jobs count as done and leave the estimate alone" {
+    let s = queued(["/a.mp4", "/b.mp4"])
+    let _ = gui.update(mut s, .ToggleSkipExisting)
+    assert jobs_of(gui.update(mut s, .Start)).1
+    ended(mut s, 1, .Skipped)
+    event(mut s, .Running { id: 2 })
+    event(mut s, .Progress { id: 2, phase: .Infer, done: 12, total: 24, fps: 6.0 })
+    let o = s.overall()
+    assert o.done == 1 && o.fraction == 0.5 && o.eta_s == .Some(2)
+    ended(mut s, 2, .Done)
+    finish(mut s)
+    assert s.items[0].status is .Skipped && s.notice.text == "Done. 1 file written to /out. 1 already existed."
+}
+
+priv fn repo(name: str, compat: core.models.Compat) -> core.models.HubResult {
+    core.models.HubResult { repo: name.clone(), model_id: "hf:$name", compat, loader: .Some("auto") }
+}
+
+priv fn ticks(mut s: gui.AppState, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(command_of(gui.update(mut s, .Tick))) }
+    out
+}
+
+test "opening the hub searches once, and typing is debounced by ticks" {
+    let s = queued([])
+    assert command_of(gui.update(mut s, .OpenHub)) == "search:1::true;"
+    assert s.hub.open && s.hub.loading
+    assert command_of(gui.update(mut s, .SetHubQuery { text: "bi" })) == ""
+    assert ticks(mut s, gui.SEARCH_WAIT_TICKS - 1) == ""
+    // Another key restarts the wait.
+    let _ = gui.update(mut s, .SetHubQuery { text: "biref " })
+    assert ticks(mut s, gui.SEARCH_WAIT_TICKS - 1) == ""
+    assert ticks(mut s, 1) == "search:2:biref:true;"
+    assert ticks(mut s, 20) == ""
+}
+
+test "answers to older searches are dropped, and errors replace the list" {
+    let s = queued([])
+    let _ = gui.update(mut s, .OpenHub)
+    let _ = gui.update(mut s, .ToggleShowAll)
+    event(mut s, .SearchDone { seq: 1, results: [repo("o/old", .Likely)] })
+    assert s.hub.loading && s.hub.results.is_empty()
+    event(mut s, .SearchDone { seq: 2, results: [repo("o/a", .Verified), repo("o/b", .Incompatible), repo("o/c", .Unknown)] })
+    assert !s.hub.loading && s.hub.visible().len() == 3
+    assert command_of(gui.update(mut s, .ToggleShowAll)) == "search:3::true;"
+    // Without "Show all" the incompatible one is hidden and the order is the worker's.
+    let shown = s.hub.visible()
+    assert shown.len() == 2 && shown[0].repo == "o/a" && shown[1].repo == "o/c"
+    event(mut s, .SearchFailed { seq: 3, reason: "offline" })
+    assert s.hub.error == .Some("offline") && s.hub.results.is_empty()
+}
+
+test "adding a model inspects it first, then saves on confirm and selects it" {
+    let s = queued([])
+    let _ = gui.update(mut s, .OpenHub)
+    assert command_of(gui.update(mut s, .AskAdd { repo: "o/a" })) == "inspect:o/a;"
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == ""
+    event(mut s, .Inspected { model: repo("o/other", .Likely) })
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == ""
+    event(mut s, .Inspected { model: repo("o/a", .Likely) })
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == "save:hf:o/a;"
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == ""
+    let models = gui.default_models()
+    models.push(gui.ModelChoice { id: "hf:o/a", name: "o/a", gated: false, prompts: false, user: true })
+    event(mut s, .Models { models, selected: "hf:o/a" })
+    assert s.model().id == "hf:o/a" && s.hub.confirm.is_none() && s.notice.tone == .Good
+    assert command_of(gui.update(mut s, .RemoveModel { id: "hf:o/a" })) == "delete:hf:o/a;"
+    event(mut s, .Models { models: gui.default_models(), selected: "" })
+    assert s.model().id == "feynobg"
+}
+
+test "an incompatible repo cannot be confirmed" {
+    let s = queued([])
+    let _ = gui.update(mut s, .AskAdd { repo: "o/u" })
+    event(mut s, .Inspected { model: repo("o/u", .Incompatible) })
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == ""
+}
+
+test "an unchecked repo can be confirmed, which is the explicit yes" {
+    let s = queued([])
+    let _ = gui.update(mut s, .AskAdd { repo: "o/u" })
+    event(mut s, .Inspected { model: repo("o/u", .Unknown) })
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == "save:hf:o/u;"
+}
+
+test "a failed save lets the user try again" {
+    let s = queued([])
+    let _ = gui.update(mut s, .AskAdd { repo: "o/a" })
+    event(mut s, .Inspected { model: repo("o/a", .Likely) })
+    assert command_of(gui.update(mut s, .ConfirmAdd)) == "save:hf:o/a;"
+    event(mut s, .SaveFailed { reason: "disk full" })
+    assert s.notice.tone == .Bad && command_of(gui.update(mut s, .ConfirmAdd)) == "save:hf:o/a;"
+}
+
+test "a source that failed before its length was known leaves the estimate" {
+    let s = queued(["/broken.mp4", "/b.mp4"])
+    let _ = gui.update(mut s, .Start)
+    failed(mut s, 1, "bad file")
+    event(mut s, .Running { id: 2 })
+    event(mut s, .Progress { id: 2, phase: .Infer, done: 12, total: 24, fps: 6.0 })
+    let o = s.overall()
+    assert o.fraction == 0.5 && o.eta_s == .Some(2)
+}

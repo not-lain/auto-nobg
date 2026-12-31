@@ -1,0 +1,80 @@
+namespace core.media
+
+const VIDEO_WITH_AUDIO: str = r#"{"streams":[
+ {"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"pix_fmt":"yuv420p",
+  "r_frame_rate":"24000/1001","avg_frame_rate":"24000/1001","duration":"10.010000","nb_frames":"240",
+  "disposition":{"default":1,"attached_pic":0}},
+ {"index":1,"codec_name":"aac","codec_type":"audio","r_frame_rate":"0/0","avg_frame_rate":"0/0","duration":"10.0","nb_frames":"470"}],
+ "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"10.010000","size":"123"}}"#
+
+const PNG: str = r#"{"streams":[{"index":0,"codec_name":"png","codec_type":"video","width":640,"height":427,
+ "pix_fmt":"rgb24","r_frame_rate":"25/1","avg_frame_rate":"0/0"}],
+ "format":{"format_name":"png_pipe"}}"#
+
+const VFR_NO_COUNT: str = r#"{"streams":[{"codec_name":"vp9","codec_type":"video","width":1280,"height":720,
+ "pix_fmt":"yuv420p","r_frame_rate":"60/1","avg_frame_rate":"2997/125"}],
+ "format":{"format_name":"matroska,webm","duration":"5.005000"}}"#
+
+test "video with audio" {
+    let i = parse_ffprobe(VIDEO_WITH_AUDIO, "a.mp4")?
+    assert i.width == 1920 && i.height == 1080
+    assert i.fps == core.frames.Rational { num: 24000, den: 1001 }
+    assert i.frames == 240
+    assert i.has_audio
+    assert i.pix_fmt == "yuv420p"
+    assert !i.is_image && !i.vfr
+    assert i.duration_s > 10.0 && i.duration_s < 10.02
+}
+
+test "png is a one frame image" {
+    let i = parse_ffprobe(PNG, "a.png")?
+    assert i.is_image
+    assert i.frames == 1
+    assert i.width == 640 && i.height == 427
+}
+
+test "variable rate without nb_frames counts duration times average rate" {
+    let i = parse_ffprobe(VFR_NO_COUNT, "a.webm")?
+    assert i.vfr
+    assert i.fps == core.frames.Rational { num: 2997, den: 125 }
+    assert i.frames == 120
+    assert !i.has_audio
+}
+
+test "constant rate without nb_frames" {
+    let i = parse_ffprobe(VFR_NO_COUNT.replace("2997/125", "60/1"), "a.webm")?
+    assert !i.vfr
+    assert i.frames == 300
+}
+
+test "rotated phone video swaps its size" {
+    let json = VIDEO_WITH_AUDIO.replace("\"pix_fmt\":\"yuv420p\",", "\"pix_fmt\":\"yuv420p\",\"side_data_list\":[{\"rotation\":-90}],")
+    let i = parse_ffprobe(json, "a.mp4")?
+    assert i.width == 1080 && i.height == 1920
+}
+
+test "failures say why" {
+    let audio_only = r#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"1.0"}}"#
+    for row in [(audio_only, "no video stream"), ("not json", "unreadable ffprobe output"), ("{}", "no video stream")] {
+        try {
+            let _ = parse_ffprobe(row.0, "x.wav")?
+            assert false
+        } catch {
+            ProbeError { reason, path } => {
+                assert reason == row.1
+                assert path == "x.wav"
+            },
+        }
+    }
+}
+
+test "probe argv asks for json streams and format" {
+    assert probe_argv("ffprobe", "in.mp4") == ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", "in.mp4"]
+}
+
+test "untagged HD is flagged, tagged and SD are not" {
+    assert parse_ffprobe(VIDEO_WITH_AUDIO, "a.mp4")?.untagged_hd
+    let tagged = VIDEO_WITH_AUDIO.replace("\"pix_fmt\":\"yuv420p\",", "\"pix_fmt\":\"yuv420p\",\"color_space\":\"smpte170m\",")
+    assert !parse_ffprobe(tagged, "a.mp4")?.untagged_hd
+    assert !parse_ffprobe(VIDEO_WITH_AUDIO.replace("1080", "480"), "a.mp4")?.untagged_hd
+}

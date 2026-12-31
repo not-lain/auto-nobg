@@ -1,0 +1,64 @@
+namespace core.frames
+
+test "rate parse table" {
+    let good: Vec<(str, u64, u64)> = [
+        ("24000/1001", 24000, 1001),
+        ("25", 25, 1),
+        ("25/1", 25, 1),
+        ("30000/1000", 30, 1),
+        ("23.976", 24000, 1001),
+        ("23.98", 24000, 1001),
+        ("29.97", 30000, 1001),
+        ("47.952", 48000, 1001),
+        ("59.94", 60000, 1001),
+        ("119.88", 120000, 1001),
+        ("24.0", 24, 1),
+        ("12.5", 25, 2),
+        (" 60 ", 60, 1),
+    ]
+    for row in good {
+        assert Rational.parse(row.0)? == Rational { num: row.1, den: row.2 }
+    }
+}
+
+test "rate parse rejects" {
+    for text in ["", "abc", "0", "0/0", "24/0", "1/2/3", "-25", "25.x", "."] {
+        assert (try Rational.parse(text)).is_err()
+    }
+}
+
+test "rate text for ffmpeg" {
+    assert Rational { num: 24000, den: 1001 }.text() == "24000/1001"
+    assert Rational { num: 25, den: 1 }.text() == "25"
+}
+
+test "frame start times" {
+    let ntsc24 = Rational { num: 24000, den: 1001 }
+    assert format_seconds(frame_micros(120, ntsc24)) == "5.005000"
+    assert format_seconds(frame_micros(0, ntsc24)) == "0.000000"
+    assert format_seconds(frame_micros(1, ntsc24)) == "0.041708"
+    assert format_seconds(frame_micros(3600, Rational { num: 1, den: 1 })) == "3600.000000"
+}
+
+test "seek lands between the previous frame and the wanted one" {
+    let rates: Vec<Rational> = [.{ num: 24000, den: 1001 }, .{ num: 30000, den: 1001 }, .{ num: 25, den: 1 }]
+    for fps in rates {
+        for frame in [1u64, 2, 119, 120, 86400, 1_000_000] {
+            let at = seek_micros(frame, fps)
+            assert at > frame_micros(frame - 1, fps)
+            assert at < frame_micros(frame, fps)
+        }
+        assert seek_micros(0, fps) == 0
+    }
+}
+
+test "frames in a duration" {
+    assert frames_in_micros(10_010_000, Rational { num: 24000, den: 1001 }) == 240
+    assert frames_in_micros(1_000_000, Rational { num: 25, den: 1 }) == 25
+}
+
+test "range length is half open" {
+    assert SourceRange { start: 120, end: 360 }.len() == 240
+    assert SourceRange { start: 5, end: 5 }.len() == 0
+    assert SourceRange { start: 6, end: 5 }.len() == 0
+}

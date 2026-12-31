@@ -1,0 +1,149 @@
+/// The MCP server: the stdio loop that turns protocol events into `actions` calls.
+namespace mcpsrv
+
+const INSTRUCTIONS: str = "Local AI background removal. probe_media inspects a file, remove_background writes cutouts for files, folders or globs, search_models, inspect_model and add_model find other models on the Hugging Face Hub, and the resolve_* tools drive a running DaVinci Resolve. Use doctor when something is missing."
+
+/// Sends one progress notification now. True when the client has gone away.
+priv fn report(mut runner: mcp.stdio.Runner, mut session: mcp.Session, id: mcp.CallId, step: mcpsrv.actions.Step) -> bool needs { std.sys.Stdio } {
+    let _ = session.notify_progress(id, mcp.Progress { progress: step.progress, total: step.total, message: .Some(step.message.clone()) })
+    try { !runner.flush(mut session)? } catch {
+        mcp.stdio.Error { .. } => true,
+    }
+}
+
+priv fn structured<T: std.Json>(value: T) -> mcp.Tool.Result {
+    try { mcp.Tool.Result.structured(value)? } catch {
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message.clone()),
+    }
+}
+
+/// Nothing done and nothing already there is a tool error, so the agent cannot read
+/// it as success.
+priv fn removed(done: mcpsrv.actions.Removed) -> mcp.Tool.Result {
+    if !done.results.is_empty() || !done.skipped.is_empty() { return structured(done) }
+    let lines: Vec<str> = []
+    for f in done.failed { lines.push("${f.input}: ${f.error}") }
+    mcp.Tool.Result.error(std.text.join(lines, "\n"))
+}
+
+priv fn dispatch(
+    mut runner: mcp.stdio.Runner,
+    mut session: mcp.Session,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcpsrv.actions.ToolError } {
+    let raw = call.arguments_raw
+    let id = call.id
+    match call.name {
+        "list_models" => {
+            let _ = mcpsrv.actions.parse_args<mcpsrv.actions.NoArgs>(raw)?
+            structured(mcpsrv.actions.list_models()?)
+        },
+        "pull_model" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.PullArgs>(raw)?
+            structured(mcpsrv.actions.pull_model(args, { step => report(mut runner, mut session, id, step) })?)
+        },
+        "search_models" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.SearchArgs>(raw)?
+            structured(mcpsrv.actions.search_models(args)?)
+        },
+        "inspect_model" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.RepoArgs>(raw)?
+            structured(mcpsrv.actions.inspect_model(args)?)
+        },
+        "add_model" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.AddArgs>(raw)?
+            structured(mcpsrv.actions.add_model(args)?)
+        },
+        "remove_background" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.RemoveArgs>(raw)?
+            removed(mcpsrv.actions.remove_background(args, { step => report(mut runner, mut session, id, step) })?)
+        },
+        "probe_media" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.ProbeArgs>(raw)?
+            structured(mcpsrv.actions.probe_media(args)?)
+        },
+        "resolve_timeline" => {
+            let _ = mcpsrv.actions.parse_args<mcpsrv.actions.NoArgs>(raw)?
+            structured(mcpsrv.actions.resolve_timeline()?)
+        },
+        "resolve_process_selection" => {
+            let args = mcpsrv.actions.parse_args<mcpsrv.actions.SelectionArgs>(raw)?
+            structured(mcpsrv.actions.process_selection(args, { step => report(mut runner, mut session, id, step) })?)
+        },
+        "doctor" => {
+            let _ = mcpsrv.actions.parse_args<mcpsrv.actions.NoArgs>(raw)?
+            structured(mcpsrv.actions.doctor())
+        },
+        // The session only yields names from the catalog.
+        _ => mcp.Tool.Result.error("unknown tool: ${call.name}"),
+    }
+}
+
+priv fn read_resource(mut session: mcp.Session, request: mcp.Resource.Read) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for f in mcpsrv.catalog.file_resources() {
+        if f.uri != request.uri { continue }
+        match move try mcpsrv.actions.resource_text(f.path) {
+            .Ok(text) => {
+                let contents = mcp.Resource.Contents.Text { uri: f.uri.clone(), mime_type: .Some(f.mime.clone()), text }
+                try { let _ = session.reply_resource_contents(request.id, [contents])? } catch {
+                    mcp.Error { message, .. } => { let _ = session.reply_error(request.id, jsonrpc.RpcError.internal_error(message.clone())) },
+                }
+            },
+            .Err(e) => {
+                let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri, e.message.clone()))
+            },
+        }
+        return
+    }
+    let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+}
+
+priv fn argument(arguments: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in arguments {
+        if pair.0 == name && !pair.1.trim().is_empty() { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn get_prompt(mut session: mcp.Session, request: mcp.Prompt.Get) {
+    let problem = if request.name != mcpsrv.catalog.PROMPT_NAME {
+        "unknown prompt: ${request.name}"
+    } else {
+        let path = argument(request.arguments, "path")
+        let subject = argument(request.arguments, "subject")
+        if path is .Some(p) && subject is .Some(s) {
+            let message = mcp.Prompt.Message { role: .User, content: .Text(mcpsrv.catalog.cut_out_text(p, s)) }
+            let _ = session.reply_prompt(request.id, mcp.Prompt.Result { messages: [message] })
+            return
+        }
+        "cut_out_subject needs the arguments path and subject"
+    }
+    let _ = session.reply_error(request.id, jsonrpc.RpcError.invalid_params(problem.clone()))
+}
+
+/// Serves MCP over stdin and stdout until the client closes them. Returns the exit code.
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        let config = mcp.Session.Config.new("autonobg", "0.1.0")
+        config.instructions = .Some(INSTRUCTIONS.clone())
+        let session = mcp.Session.new(move config, mcpsrv.catalog.build()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = try { dispatch(mut runner, mut session, call)? } catch {
+                        mcpsrv.actions.ToolError { message } => mcp.Tool.Result.error(message.clone()),
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                },
+                .ReadResource(request) => read_resource(mut session, request),
+                .GetPrompt(request) => get_prompt(mut session, request),
+                _ => {},
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("autonobg mcp: $message"); 1 },
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("autonobg mcp: $message"); 1 },
+    }
+}

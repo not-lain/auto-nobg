@@ -1,0 +1,69 @@
+namespace gui.runner_tests
+
+test "media lines read like the queue shows them" {
+    let info = core.media.MediaInfo { width: 1920, height: 1080, fps: core.frames.Rational { num: 24000, den: 1001 }, frames: 60, duration_s: 2.5, has_audio: false, pix_fmt: "yuv420p", is_image: false }
+    assert gui.runner.media_text(info) == "1920x1080  ·  2.5 s  ·  23.98 fps"
+    assert gui.runner.size_text(3_150_000) == "3.1 MB"
+    assert gui.runner.size_text(12) == "1 KB"
+}
+
+test "pickers print one path per line" {
+    assert gui.desk.picked_paths("C:\\a.mp4\r\n\r\nC:\\b c.mov\r\n") == ["C:\\a.mp4", "C:\\b c.mov"]
+    assert gui.desk.picker(.Windows, false)[0] == "powershell"
+    assert gui.desk.picker(.Windows, false)[4].contains(r"$d.Multiselect=$true")
+    assert gui.desk.picker(.MacOs, true)[0] == "osascript"
+}
+
+test "a folder run takes videos and images, not hidden files or earlier cutouts" {
+    for name in ["a.mp4", "B.MOV", "still.JPEG"] { assert gui.desk.is_media(name) }
+    for name in [".a.mp4", "notes.txt", "clip_nobg.mov", "clip_matte.mov", "mp4"] { assert !gui.desk.is_media(name) }
+}
+
+test "a folder lists its media, and its subfolders only when asked" {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/v/sub")?
+            for path in ["/v/b.mp4", "/v/a.png", "/v/notes.txt", "/v/a_nobg.mov", "/v/sub/c.mov"] { std.sys.write_text(path, "x")? }
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let flat = gui.desk.media_in("/v", false)
+        assert flat.len() == 2 && flat[0].ends_with("a.png") && flat[1].ends_with("b.mp4")
+        assert gui.desk.media_in("/v", true).len() == 3
+    }
+}
+
+priv fn planned(formats: Vec<core.ffmpeg.OutputKind>, stems: Vec<str>) -> core.batch.Plan {
+    let items: Vec<core.batch.Item> = []
+    for stem in stems { items.push(.{ input: "/in/$stem.mp4", stem: stem.clone(), action: .Run }) }
+    core.batch.Plan { opts: .{ model_id: "m", formats: formats.clone(), out_dir: "/out" }, items }
+}
+
+test "a run is held for any requested output already on disk, complete or not" {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/out/c_nobg_png")?
+            std.sys.write_text("/out/a_nobg.mov", "x")?
+            std.sys.write_text("/out/b_matte.mov", "x")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let stems: Vec<str> = ["a", "b", "c", "d"]
+        assert gui.runner.overwritten(planned([.ProRes4444], stems)) == [0]
+        assert gui.runner.overwritten(planned([.Matte, .PngSeq], stems)) == [1, 2]
+    }
+}
+
+test "a skipped item overwrites nothing" {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/out")?
+            std.sys.write_text("/out/a_nobg.mov", "x")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let plan = planned([.ProRes4444], ["a"])
+        plan.items[0].action = .Skip { outputs: [] }
+        assert gui.runner.overwritten(plan).is_empty()
+    }
+}

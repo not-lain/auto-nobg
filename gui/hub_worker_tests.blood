@@ -1,0 +1,21 @@
+namespace gui.hub_worker_tests
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(core.parent(path) ?? "/")?
+        std.sys.write_text(path, text)?
+    } catch { std.sys.IoError { .. } => assert false }
+}
+
+test "the picker lists user models after the built-ins, and a damaged user file is reported" {
+    provide { std.sys.MemFs } {
+        write("/res/models.json", "{\"version\":1,\"default\":\"feynobg\",\"models\":[{\"id\":\"feynobg\",\"name\":\"FeyNobg\"},{\"id\":\"fake\",\"name\":\"Fake (tests)\",\"loader\":\"fake\",\"hidden\":true}]}")
+        write("/data/models.user.json", "{\"version\":1,\"models\":[{\"id\":\"hf:o/a\",\"name\":\"o/a\",\"hf_repo\":\"o/a\"}]}")
+        let at = gui.hub_worker.Paths { resource_dir: "/res", data_dir: "/data", allow_fake: false }
+        let (list, problem) = gui.hub_worker.load(at)
+        assert problem.is_none() && list.len() == 2 && !list[0].user && list[1].user && list[1].id == "hf:o/a"
+        write("/data/models.user.json", "{ not json")
+        let (rest, why) = gui.hub_worker.load(at)
+        assert why.is_some() && rest.len() == 1
+    }
+}

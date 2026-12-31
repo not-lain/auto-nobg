@@ -1,0 +1,149 @@
+namespace mcpsrv.actions
+
+priv fn registry() -> core.models.Manifest fails { core.models.ModelError } {
+    core.models.parse(r#"{"version":1,"default":"feynobg","models":[{"id":"feynobg","name":"FeyNobg","loader":"auto"},{"id":"sam3","name":"SAM3","loader":"sam3","gated":true,"prompts":true},{"id":"fake","name":"Fake","loader":"fake","hidden":true}]}"#)?
+}
+
+priv fn options(raw: str, manifest: core.models.Manifest) -> core.job.JobOptions fails { ToolError, core.job.OptionError } {
+    core.job.Options.validate(remove_options(parse_args<RemoveArgs>(raw)?)?, manifest, false)?
+}
+
+priv fn refusal(raw: str) -> str fails { core.models.ModelError } {
+    let manifest = registry()?
+    try {
+        let _ = options(raw, manifest)?
+        "accepted"
+    } catch {
+        ToolError { message } => message.clone(),
+        core.job.OptionError.Kind { error } => error.message(),
+        core.job.OptionError.NoFormats => "formats must not be empty",
+        core.job.OptionError.BadDevice { .. } => "device",
+        core.job.OptionError.ZeroBatch => "batch_size",
+        core.job.OptionError.BadSmooth => "temporal_smooth",
+        core.job.OptionError.NoOutDir => "out_dir",
+        core.job.OptionError.PromptUnsupported { model_id } => core.job.OptionError.PromptUnsupported { model_id: model_id.clone() }.message(),
+        core.job.OptionError.Model { error } => error.message(),
+    }
+}
+
+test "remove_background arguments default to the registry model and ProRes" {
+    let opts = options(r#"{"inputs":["a.mp4"],"out_dir":"out"}"#, registry()?)?
+    assert opts.model_id == "feynobg"
+    assert opts.formats == [core.ffmpeg.OutputKind.ProRes4444]
+    assert opts.device == .Auto
+    assert opts.batch_size == 1
+    assert opts.prompt.is_none()
+}
+
+test "bad arguments are refused before anything runs" {
+    assert refusal(r#"{"inputs":[],"out_dir":"out"}"#)? == "inputs must list at least one file"
+    assert refusal(r#"{"inputs":["a"],"out_dir":" "}"#)? == "out_dir"
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","model_id":"nope"}"#)?.contains("unknown model 'nope'")
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","model_id":"fake"}"#)?.contains("AUTONOBG_ALLOW_FAKE")
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","prompt":"dog"}"#)?.contains("does not take a prompt")
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","formats":["gif"]}"#)?.contains("unknown format 'gif'")
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","formats":[]}"#)? == "formats must not be empty"
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","device":"tpu"}"#)? == "device"
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","batch_size":0}"#)? == "batch_size"
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","temporal_smooth":1.0}"#)? == "temporal_smooth"
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","output":"x"}"#)?.starts_with("invalid arguments")
+    assert refusal(r#"{"out_dir":"o"}"#)?.starts_with("invalid arguments")
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","model_id":"sam3","prompt":"dog"}"#)? == "accepted"
+    // A model that takes a prompt runs without one, on the worker's default subject.
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","model_id":"sam3"}"#)? == "accepted"
+}
+
+test "a Hub repo is a model id, and may be given a prompt" {
+    let opts = options(r#"{"inputs":["a"],"out_dir":"o","model_id":"o/n","prompt":"dog","recursive":true,"skip_existing":true}"#, registry()?)?
+    assert opts.model_id == "hf:o/n" && opts.prompt == .Some("dog")
+    assert refusal(r#"{"inputs":["a"],"out_dir":"o","model_id":"hf:bad"}"#)?.contains("hf:owner/name")
+}
+
+test "both format vocabularies are taken" {
+    assert options(r#"{"inputs":["a"],"out_dir":"o","formats":["mov","png_seq","matte","prores4444"]}"#, registry()?)?.formats == [core.ffmpeg.OutputKind.ProRes4444, .PngSeq, .Matte]
+}
+
+test "search arguments are strict" {
+    assert (try parse_args<SearchArgs>(r#"{"q":"x"}"#)).is_err()
+    assert (try parse_args<SearchArgs>(r#"{"query":"x","limit":50,"include_unknown":true}"#)).is_ok()
+}
+
+test "a batch report is split by how each input ended" {
+    let report = core.batch.summarize("m", [
+        core.batch.ItemReport { input: "a", status: .Done, frames: 3 },
+        core.batch.ItemReport { input: "b", status: .Skipped },
+        core.batch.ItemReport { input: "c", status: .Failed, error: .Some("MODEL_GATED: accept it"), error_kind: .Some(.ModelGated) },
+        core.batch.ItemReport { input: "d", status: .Cancelled },
+    ])
+    let got = removed_result(report)
+    assert got.results.len() == 1 && got.results[0].frames == 3 && got.skipped.len() == 1
+    assert got.failed.len() == 2 && got.failed[0].error.contains("HF_TOKEN") && got.failed[1].error == "cancelled"
+}
+
+test "model rows carry the download state and the default" {
+    let listing = core.session.ModelListing {
+        default_id: "feynobg",
+        models: [.{ model: core.models.Model { id: "feynobg", name: "F" }, status: .Some(.{ model_id: "feynobg", downloaded: true, size_bytes: .Some(5) }) }],
+        status_error: .None,
+    }
+    let rows = model_rows(listing)
+    assert rows.models[0].is_default && rows.models[0].downloaded == .Some(true) && rows.models[0].size_bytes == .Some(5)
+}
+
+test "a gated model says to set HF_TOKEN, after the worker's own message" {
+    let gated = core.session.Error.Worker { error: .Remote { error: .{ id: 1, code: 1001, kind: .ModelGated, message: "accept the license at https://huggingface.co/o/n", detail: "" } } }
+    let message = tool_error(gated).message
+    assert message.starts_with("MODEL_GATED: accept the license at https://huggingface.co/o/n") && message.contains("HF_TOKEN")
+    assert !tool_error(core.session.Error.Setup { reason: "MODEL_GATED" }).message.contains("HF_TOKEN")
+}
+
+test "progress rises across stages and inputs and never passes 100" {
+    let seen: Vec<f64> = [
+        overall_percent(0, 2, .Infer, 0, .Some(10)),
+        overall_percent(0, 2, .Infer, 5, .Some(10)),
+        overall_percent(0, 2, .Finalize, 10, .Some(10)),
+        overall_percent(1, 2, .Infer, 5, .Some(10)),
+        overall_percent(1, 2, .Infer, 99, .Some(10)),
+    ]
+    for i in 1..seen.len() { assert seen[i] > seen[i - 1] }
+    assert seen[seen.len() - 1] < 100.0
+}
+
+test "a timeline reply keeps its items" {
+    let t = parse_timeline(r#"{"project":"Demo","timeline":"Edit 1","fps":"23.976","start_frame":86400,"end_frame":87600,"tracks":[],"items":[{"item_id":"a","name":"clip.mp4","track":1,"start":86400,"end":86640,"selected":true}],"extra":1}"#)?
+    assert t.items.len() == 1 && t.items[0].selected && t.items[0].start == 86400
+}
+
+priv fn required_keys<T: std.Json>(schema: str, value: T) -> bool fails { std.json.Bad, std.NotFound } {
+    let want = std.json.Value.parse(schema)?
+    let got = std.json.Value.parse(std.json.encode(value))?
+    let keys = want.get("required")?
+    for i in 0..keys.len() {
+        let key = keys.at(i)?.as_str() ?? ""
+        if got.get_view(key).is_none() { return false }
+    }
+    true
+}
+
+priv fn output_schema(name: str) -> str fails { mcp.Error } {
+    for t in mcpsrv.catalog.tools()? {
+        if t.name == name {
+            if t.output_schema is .Some(s) { return s.as_str().to_owned() }
+        }
+    }
+    "{}"
+}
+
+test "structured results carry every key their outputSchema requires" {
+    assert required_keys(output_schema("list_models")?, ModelList { models: [], status_error: .None })?
+    assert required_keys(output_schema("pull_model")?, core.worker.Pulled { model_id: "m", downloaded: true })?
+    assert required_keys(output_schema("remove_background")?, Removed { model_id: "m", results: [], skipped: [], failed: [] })?
+    assert required_keys(output_schema("search_models")?, SearchResults { query: "", results: [] })?
+    assert required_keys(output_schema("inspect_model")?, core.models.HubResult { repo: "o/n", model_id: "hf:o/n" })?
+    assert required_keys(output_schema("add_model")?, Added { model_id: "hf:o/n", repo: "o/n", added: true, compat: .Likely, gated: false, prompts: false, size_bytes: .None, license: "" })?
+    let info = core.media.MediaInfo { width: 2, height: 2, fps: .{ num: 24000, den: 1001 }, frames: 1, duration_s: 0.0, has_audio: false, pix_fmt: "rgb24", is_image: true }
+    assert required_keys(output_schema("probe_media")?, probed("a.png", info))?
+    assert required_keys(output_schema("resolve_timeline")?, Timeline {})?
+    assert required_keys(output_schema("resolve_process_selection")?, core.session.ResolveRun { out_dir: "o", placed: [], failed: [] })?
+    assert required_keys(output_schema("doctor")?, core.env.Diagnosis { resource_dir: .None, data_dir: .None, mailbox_dir: .None, ffmpeg: .None, ffprobe: .None, uv: .None, accel: "cpu", worker: .None, problems: [], error: .None })?
+}

@@ -1,0 +1,158 @@
+namespace core.ffmpeg
+
+priv fn video() -> core.media.MediaInfo {
+    core.media.MediaInfo {
+        width: 1920,
+        height: 1080,
+        fps: core.frames.Rational { num: 24000, den: 1001 },
+        frames: 240,
+        duration_s: 10.01,
+        has_audio: true,
+        pix_fmt: "yuv420p",
+        is_image: false,
+    }
+}
+
+priv fn image() -> core.media.MediaInfo {
+    core.media.MediaInfo { width: 64, height: 48, fps: .{ num: 25, den: 1 }, frames: 1, duration_s: 0.0, has_audio: false, pix_fmt: "rgb24", is_image: true }
+}
+
+priv fn line(argv: Vec<str>) -> str {
+    std.text.join(argv, " ")
+}
+
+test "decoding a whole file has no seek and no frame limit" {
+    assert line(decode_argv("ffmpeg", "in.mp4", video(), .None)) == "ffmpeg -hide_banner -loglevel error -i in.mp4 -map 0:V:0 -fps_mode passthrough -f rawvideo -pix_fmt rgb24 pipe:1"
+}
+
+test "decoding a range seeks half a frame early, before the input" {
+    let argv = decode_argv("ffmpeg", "in.mp4", video(), .Some(.{ start: 120, end: 360 }))
+    assert line(argv) == "ffmpeg -hide_banner -loglevel error -ss 4.984146 -i in.mp4 -map 0:V:0 -frames:v 240 -fps_mode passthrough -f rawvideo -pix_fmt rgb24 pipe:1"
+}
+
+test "variable rate is conformed and untagged HD is read as bt709" {
+    let info = video()
+    info.vfr = true
+    info.untagged_hd = true
+    let text = line(decode_argv("ffmpeg", "in.webm", info, .None))
+    assert text.contains("-fps_mode cfr -r 24000/1001")
+    assert text.contains("-vf scale=in_color_matrix=bt709")
+}
+
+test "decoding an image takes one frame and never seeks" {
+    let text = line(decode_argv("ffmpeg", "in.png", image(), .Some(.{ start: 5, end: 9 })))
+    assert !text.contains("-ss")
+    assert text.contains("-frames:v 1 -f rawvideo")
+}
+
+priv fn silent() -> core.media.MediaInfo {
+    let info = video()
+    info.has_audio = false
+    info
+}
+
+priv fn encoded(kind: OutputKind, info: core.media.MediaInfo, range: Option<core.frames.SourceRange>, out: str) -> str {
+    line(encode_argv("ffmpeg", kind, info, "in.mp4", range, out))
+}
+
+test "prores 4444 carries the audio of the same range" {
+    let text = encoded(.ProRes4444, video(), .Some(.{ start: 120, end: 360 }), "o.mov")
+    assert text.contains("-i pipe:0 -ss 5.005000 -t 10.010000 -i in.mp4 -map 0:v -map 1:a? -c:a pcm_s16le -vf ")
+    assert text.ends_with(" o.mov")
+}
+
+test "a whole file takes its audio from the start, as long as the video" {
+    let text = encoded(.ProRes4444, video(), .None, "o.mov")
+    assert text.contains("-i pipe:0 -t 10.010000 -i in.mp4 -map 0:v -map 1:a?")
+    assert !text.contains("-ss")
+}
+
+test "mattes, png sequences and stills get no audio" {
+    for text in [encoded(.Matte, video(), .None, "m.mov"), encoded(.PngSeq, video(), .None, "p_%06d.png"), encoded(.ProRes4444, image(), .None, "i.mov")] {
+        assert !text.contains("in.mp4") && !text.contains("pcm_s16le")
+    }
+}
+
+test "prores 4444 keeps alpha and tags bt709" {
+    assert encoded(.ProRes4444, silent(), .None, "o.mov") == "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt rgba -s 1920x1080 -r 24000/1001 -i pipe:0 -vf scale=out_color_matrix=bt709:out_range=tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -alpha_bits 16 -vendor apl0 o.mov"
+}
+
+test "matte is prores 422 hq from gray" {
+    assert encoded(.Matte, video(), .None, "m.mov") == "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt gray -s 1920x1080 -r 24000/1001 -i pipe:0 -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le -vendor apl0 m.mov"
+}
+
+test "png sequence numbers from zero" {
+    let text = encoded(.PngSeq, video(), .None, "d/c_nobg_%06d.png")
+    assert text.ends_with("-i pipe:0 -c:v png -pix_fmt rgba -start_number 0 d/c_nobg_%06d.png")
+}
+
+test "png of an image is a single file" {
+    let text = encoded(.PngSeq, image(), .None, "c_nobg.png")
+    assert text.ends_with("-c:v png -pix_fmt rgba -frames:v 1 -update 1 c_nobg.png")
+}
+
+test "output names" {
+    assert output_path("out", "clip", .ProRes4444, false) == core.join("out", "clip_nobg.mov")
+    assert output_path("out", "clip", .Matte, false) == core.join("out", "clip_matte.mov")
+    assert output_path("out", "clip", .PngSeq, false) == core.join(core.join("out", "clip_nobg_png"), "clip_nobg_%06d.png")
+    assert output_path("out", "clip", .PngSeq, true) == core.join("out", "clip_nobg.png")
+}
+
+test "a percent is doubled only where ffmpeg reads a pattern" {
+    let pattern = encoder_path("100% done", "shot 50%", .PngSeq, false)
+    assert pattern == core.join(core.join("100%% done", "shot 50%%_nobg_png"), "shot 50%%_nobg_%06d.png")
+    assert output_path("100% done", "shot 50%", .PngSeq, false) == core.join(core.join("100% done", "shot 50%_nobg_png"), "shot 50%_nobg_%06d.png")
+    for kind in [OutputKind.ProRes4444, .Matte] {
+        assert encoder_path("100% done", "50%", kind, false) == output_path("100% done", "50%", kind, false)
+    }
+    assert encoder_path("100% done", "50%", .PngSeq, true) == output_path("100% done", "50%", .PngSeq, true)
+    assert encoded(.PngSeq, video(), .None, pattern).ends_with("-start_number 0 $pattern")
+}
+
+test "format names are CLI aliases or wire names" {
+    assert parse_kinds(["mov,png,matte"])? == [OutputKind.ProRes4444, .PngSeq, .Matte]
+    assert parse_kinds(["prores4444,png_seq,matte"])? == [OutputKind.ProRes4444, .PngSeq, .Matte]
+    assert parse_kinds(["matte, matte", "mov"])? == [OutputKind.Matte, .ProRes4444]
+    for bad in ["", "gif", "mov,,png"] {
+        assert (try parse_kinds([bad.clone()])).is_err()
+    }
+}
+
+test "the wire names are the Json renames" {
+    for kind in all_kinds() {
+        assert std.json.encode(kind) == "\"${kind.wire_name()}\""
+    }
+}
+
+test "staging is a hidden partial sibling with the same extension" {
+    assert staging_path("out", "clip", .ProRes4444, false) == core.join("out", ".clip_nobg.partial.mov")
+    assert staging_path("out", "clip", .Matte, false) == core.join("out", ".clip_matte.partial.mov")
+    assert staging_path("out", "clip", .PngSeq, true) == core.join("out", ".clip_nobg.partial.png")
+    assert staging_path("out", "clip", .PngSeq, false) == core.join(core.join("out", ".clip_nobg_png.partial"), "clip_nobg_%06d.png")
+    assert encoder_staging_path("o", "5%", .PngSeq, false) == core.join(core.join("o", ".5%%_nobg_png.partial"), "5%%_nobg_%06d.png")
+}
+
+test "outputs are recognised by name, partial leftovers are not outputs" {
+    for name in ["a_nobg.mov", "A_MATTE.MOV", "a_nobg.png"] { assert is_output_name(name, false) }
+    assert is_output_name("a_nobg_png", true)
+    assert !is_output_name("a.mov", false) && !is_output_name("a_nobg.mov", true) && !is_output_name("a_nobg_png", false)
+    for name in [".a_nobg.partial.mov", ".a_nobg_png.partial"] { assert is_partial_name(name) }
+    assert !is_partial_name("a.partial.mov") && !is_partial_name("a_nobg.mov")
+}
+
+test "stems stay distinct" {
+    assert stem_of("/a/b/my.clip.mp4") == "my.clip"
+    assert stem_of("noext") == "noext"
+    assert stem_of("/a/.hidden") == ".hidden"
+    assert unique_stems(["clip", "Clip", "clip", "other"]) == ["clip", "Clip_2", "clip_3", "other"]
+}
+
+@target(os: "windows")
+test "a Windows path gives just its stem" {
+    assert stem_of(r#"C:\tmp\shots\t.mp4"#) == "t"
+    assert output_path(r#"C:\out"#, "t", .PngSeq, false) == r#"C:\out\t_nobg_png\t_nobg_%06d.png"#
+}
+
+test "clip names become safe file names" {
+    assert safe_file_name("A/B: 50%? <x>|\"y\".mov") == "A_B_ 50__ _x___y_.mov"
+}

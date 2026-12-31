@@ -1,0 +1,428 @@
+/// The Python worker as a child process speaking JSON-RPC over its pipes.
+namespace core.worker
+
+/// How to start a worker. `env` is added on top of this process's environment.
+pub struct Launch {
+    program: str,
+    args: Vec<str>,
+    env: Vec<(str, str)> = [],
+}
+
+/// Why a worker call failed.
+pub enum WorkerError {
+    Spawn { reason: str },
+    /// The process ended or its pipes broke. `stderr` is the tail of what it printed.
+    Exited { stderr: str },
+    /// The process is alive but wrote no line for `seconds`.
+    Stalled { seconds: u64, stderr: str },
+    /// The worker answered with an error.
+    Remote { error: core.rpc.RemoteError },
+    /// The result of `method` does not have the shape of docs/protocol.md.
+    BadReply { method: str },
+}
+
+/// The message to show for `e`.
+pub fn WorkerError.message(e: WorkerError) -> str {
+    match e {
+        .Spawn { reason } => "could not start the worker: $reason",
+        .Exited { stderr } => "the worker stopped unexpectedly: $stderr",
+        .Remote { error } => "${error.kind.name()}: ${error.message}",
+        .BadReply { method } => "the worker sent an unreadable $method result",
+        .Stalled { seconds, stderr } => "the worker sent nothing for $seconds s and was given up on (set $STALL_VAR to wait longer): $stderr",
+    }
+}
+
+/// The kind the worker gave, when it answered at all.
+pub fn WorkerError.kind(e: WorkerError) -> Option<core.rpc.ErrorKind> {
+    match e {
+        .Remote { error } => .Some(error.kind),
+        _ => .None,
+    }
+}
+
+/// The process is unusable: it has to be replaced before the next request.
+pub fn WorkerError.worker_gone(e: WorkerError) -> bool {
+    e is .Exited { .. } || e is .Stalled { .. }
+}
+
+/// The `hello` result.
+@derive(std.Json)
+pub struct Hello {
+    worker_version: str,
+    nobg_version: str,
+    torch_version: str,
+    python_version: str,
+    devices: Vec<str>,
+    default_device: str,
+    gpu_name: Option<str>,
+}
+
+/// What a running request reports before and at its end.
+pub enum Event {
+    Progress { progress: core.rpc.Progress },
+    Log { level: str, message: str },
+    Done { json: str },
+}
+
+const TAIL_BYTES: u64 = 4096
+const POLL_NS: u64 = 250_000_000
+const SHUTDOWN_NS: u64 = 10_000_000_000
+const STALL_VAR: str = "AUTONOBG_WORKER_STALL_S"
+/// Installing packages, downloading and loading a model are silent for minutes.
+const SETUP_STALL_S: u64 = 600
+const INFER_STALL_S: u64 = 120
+/// How long a stalled job is given to clean up after `job.cancel`.
+const GRACE_NS: u64 = 5_000_000_000
+
+/// A running worker. It must be consumed by `shutdown`.
+pub linear struct WorkerClient {
+    priv child: std.sys.IoChild,
+    priv pending: std.bytes.Bytes,
+    priv errors: std.bytes.Bytes,
+    priv next_id: u64,
+    priv stall_override_s: Option<u64>,
+    /// The last progress was in the `infer` stage.
+    priv inferring: bool,
+    /// Frames per model call of the running job: inference goes quiet that much longer.
+    priv batch_size: u64,
+    /// The running job and the id of its `job.run` request.
+    priv job: Option<(str, u64)>,
+    /// Set once the worker stalled: nothing more is sent to it.
+    priv stalled_s: Option<u64>,
+}
+
+/// `base` with `extra` laid over it, as `KEY=VALUE` strings. Keys match without case,
+/// as Windows treats them.
+pub fn merged_env(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<str> {
+    let replaced: Set<str> = Set.new()
+    for pair in extra { let _ = replaced.insert(std.text.ascii_lower_str(pair.0)) }
+    let out: Vec<str> = []
+    for pair in base {
+        // Windows keeps per-drive entries with empty names; a child env refuses them.
+        if pair.0.is_empty() || pair.0.contains("=") { continue }
+        if !replaced.contains(std.text.ascii_lower_str(pair.0)) { out.push("${pair.0}=${pair.1}") }
+    }
+    for pair in extra { out.push("${pair.0}=${pair.1}") }
+    out
+}
+
+/// How long to wait for the next line. `override_s` replaces both defaults.
+priv fn stall_limit_s(override_s: Option<u64>, inferring: bool, batch_size: u64) -> u64 {
+    override_s ?? (if inferring { INFER_STALL_S * std.num.max(batch_size, 1) } else { SETUP_STALL_S })
+}
+
+/// `AUTONOBG_WORKER_STALL_S` from the launch environment, else this process's.
+priv fn stall_override(launch: Launch) -> Option<u64> needs { std.sys.Env } fails { WorkerError } {
+    let text = std.sys.Env.var(STALL_VAR)
+    for pair in launch.env {
+        if pair.0 == STALL_VAR { text = .Some(pair.1.clone()) }
+    }
+    let .Some(value) = text else { return .None }
+    if value.is_empty() { return .None }
+    let seconds: u64 = std.num.parse_u64(value) ?? 0
+    if seconds == 0 { fail WorkerError.Spawn { reason: "$STALL_VAR must be a whole number of seconds above 0, got '$value'" } }
+    .Some(seconds)
+}
+
+/// Starts the process. Nothing is sent yet.
+pub fn start(launch: Launch) -> WorkerClient needs { std.sys.Process, std.sys.Env } fails { WorkerError } {
+    let stall_override_s = stall_override(launch)?
+    let cmd = std.sys.command(launch.program)
+    for a in launch.args { cmd.args.push(a.clone()) }
+    if !launch.env.is_empty() { cmd.env = .Some(merged_env(std.sys.Env.vars(), launch.env)) }
+    let options = std.sys.SpawnOptions.piped()
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WorkerError.Spawn { reason: "$path: $kind" },
+    }
+    WorkerClient { child, pending: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), next_id: 1, stall_override_s, inferring: false, batch_size: 1, job: .None, stalled_s: .None }
+}
+
+priv fn keep_tail(mut errors: std.bytes.Bytes, more: [u8]) {
+    errors.push_bytes(more)
+    if errors.len() > TAIL_BYTES * 2 {
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(errors.view_of()[errors.len() - TAIL_BYTES..])
+        errors = tail
+    }
+}
+
+priv fn lossy(bytes: [u8]) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => {
+            let out = ""
+            for b in bytes { out.push(if b < 0x80 { ascii(b) } else { "?" }) }
+            out
+        },
+    }
+}
+
+priv fn ascii(b: u8) -> str {
+    let one = std.bytes.Bytes.new()
+    one.push_byte(b)
+    one.to_str() ?? "?"
+}
+
+priv fn stderr_tail(c: WorkerClient) -> str {
+    let n = c.errors.len()
+    let from = if n > TAIL_BYTES { n - TAIL_BYTES } else { 0 }
+    lossy(c.errors.view_of()[from..]).trim()
+}
+
+/// Moves whatever stderr holds into the tail, waiting at most `wait_ns` for it. Returns
+/// whether there was anything.
+priv fn drain_stderr(mut c: WorkerClient, wait_ns: u64) -> bool {
+    let any = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try { c.child.read_stderr_within(mut chunk, wait_ns)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { break }
+        any = true
+        keep_tail(mut c.errors, chunk.view_of())
+    }
+    any
+}
+
+priv fn exited(mut c: WorkerClient) -> WorkerError {
+    let _ = drain_stderr(mut c, POLL_NS)
+    WorkerError.Exited { stderr: stderr_tail(c) }
+}
+
+/// The next complete line already buffered.
+priv fn take_line(mut c: WorkerClient) -> Option<str> {
+    let view = c.pending.view_of()
+    for i in 0..view.len() {
+        if view[i] == '\n' {
+            let line = lossy(view[0..i])
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(view[i + 1..])
+            c.pending = rest
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+/// Asks a stalled job to stop and waits up to `GRACE_NS` for its answer, so it can kill
+/// its ffmpeg children and delete its staged outputs before the process is aborted.
+priv fn give_up_on_job(mut c: WorkerClient) {
+    if c.job is .None { return }
+    let .Some(job) = c.job else { return }
+    let (job_id, request_id) = (job.0.clone(), job.1)
+    c.job = .None
+    // A worker whose pipe is gone cannot be asked.
+    let asked = try cancel(mut c, job_id)
+    if asked is .Err(_) { return }
+    loop (waited_ns: u64 = 0) {
+        if waited_ns >= GRACE_NS { break }
+        if take_line(mut c) is .Some(line) {
+            match move core.rpc.decode_line(line) {
+                .Result { id } => if id == request_id { break },
+                .Error { error } => if error.id == request_id { break },
+                _ => {},
+            }
+            continue(waited_ns)
+        }
+        let got: Option<u64> = try {
+            .Some(c.child.read_stdout_within(mut c.pending, POLL_NS)?)
+        } catch {
+            std.sys.IoError { kind } => if kind is .TimedOut { .None } else { break },
+        }
+        let _ = drain_stderr(mut c, 0)
+        if got == .Some(0) { break }
+        // A worker that keeps writing still runs out of grace.
+        continue(waited_ns + POLL_NS)
+    }
+}
+
+priv fn stalled(mut c: WorkerClient, seconds: u64) -> WorkerError {
+    give_up_on_job(mut c)
+    c.stalled_s = .Some(seconds)
+    let _ = drain_stderr(mut c, 0)
+    WorkerError.Stalled { seconds, stderr: stderr_tail(c) }
+}
+
+/// Blocks until the worker writes a full line. A job can run for hours, so the limit is
+/// on the silence between lines, not on the whole wait. Outside inference, stderr output
+/// also shows the worker is alive: installers and downloaders only talk there.
+priv fn read_line(mut c: WorkerClient) -> str fails { WorkerError } {
+    let limit_s = stall_limit_s(c.stall_override_s, c.inferring, c.batch_size)
+    loop (silent_ns: u64 = 0) {
+        if take_line(mut c) is .Some(line) { return line }
+        let got: Option<u64> = try {
+            .Some(c.child.read_stdout_within(mut c.pending, POLL_NS)?)
+        } catch {
+            std.sys.IoError { kind } => if kind is .TimedOut { .None } else { fail exited(mut c) },
+        }
+        let noisy = drain_stderr(mut c, 0)
+        if got is .Some(n) {
+            if n == 0 { fail exited(mut c) }
+            continue(silent_ns)
+        }
+        if noisy && !c.inferring { continue(0) }
+        // Each empty read waited out the whole poll.
+        if (silent_ns + POLL_NS) / 1_000_000_000 >= limit_s { fail stalled(mut c, limit_s) }
+        continue(silent_ns + POLL_NS)
+    }
+}
+
+/// Writes one request and returns its id.
+pub fn send(mut c: WorkerClient, method: str, params_json: str) -> u64 fails { WorkerError } {
+    if c.stalled_s is .Some(seconds) { fail WorkerError.Stalled { seconds, stderr: stderr_tail(c) } }
+    c.inferring = false
+    let id = c.next_id
+    c.next_id += 1
+    let line = core.rpc.encode_request(id, method, params_json)
+    let bytes = std.bytes.of_str(line)
+    try { c.child.write_all(bytes.view_of())? } catch {
+        std.sys.IoError { .. } => fail exited(mut c),
+    }
+    id
+}
+
+/// The next event of request `id`. Answers to other requests (a cancel) are dropped,
+/// and so are stdout lines that are not protocol messages.
+pub fn recv(mut c: WorkerClient, id: u64) -> Event fails { WorkerError } {
+    loop {
+        let line = read_line(mut c)?
+        match move core.rpc.decode_line(line) {
+            .Progress { progress } => {
+                c.inferring = progress.phase == core.rpc.Stage.Infer
+                return .Progress { progress }
+            },
+            .Log { level, message } => return .Log { level, message },
+            .Result { id: got, json } => if got == id { return .Done { json } },
+            // A null id means the worker could not read the request at all.
+            .Error { error } => if error.id == id || error.id == 0 { fail WorkerError.Remote { error } },
+            .Malformed { line: noise } => keep_tail(mut c.errors, std.bytes.of_str("$noise\n").view_of()),
+        }
+    }
+}
+
+/// Asks the worker to stop job `job_id`. The job's own request then fails `CANCELLED`.
+pub fn cancel(mut c: WorkerClient, job_id: str) fails { WorkerError } {
+    let _ = send(mut c, "job.cancel", "{\"job_id\":${std.json.encode(job_id)}}")?
+}
+
+/// Sends a request and waits for its result. `on_event` sees progress and log events;
+/// returning true on a progress event cancels that job.
+pub fn call(mut c: WorkerClient, method: str, params_json: str, on_event: Event -> bool) -> str fails { WorkerError } {
+    let id = send(mut c, method, params_json)?
+    let cancelling = false
+    loop {
+        let event = recv(mut c, id)?
+        if event is .Done { json } { return json.clone() }
+        if on_event(event) && !cancelling {
+            if event is .Progress { progress } {
+                cancel(mut c, progress.job_id)?
+                cancelling = true
+            }
+        }
+    }
+}
+
+/// Sends `job.run` and waits for its result, as `call`. The stall limit follows the
+/// job's batch size, and a stall cancels the job before the worker is given up on.
+pub fn run_job(mut c: WorkerClient, params: core.job.RunParams, on_event: Event -> bool) -> str fails { WorkerError } {
+    c.batch_size = params.batch_size
+    c.job = .Some((params.job_id.clone(), c.next_id))
+    let outcome = try call(mut c, "job.run", std.json.encode(params), on_event)
+    c.job = .None
+    c.batch_size = 1
+    match move outcome {
+        .Ok(json) => json,
+        .Err(e) => fail e,
+    }
+}
+
+@derive(std.Json)
+priv struct ModelParams {
+    model_id: str,
+}
+
+/// The `models.status` result.
+@derive(std.Json)
+pub struct ModelStatus {
+    model_id: str,
+    downloaded: bool,
+    size_bytes: Option<u64> = .None,
+}
+
+/// The `models.pull` result.
+@derive(std.Json)
+pub struct Pulled {
+    model_id: str,
+    downloaded: bool,
+}
+
+@derive(std.Json)
+priv struct SearchParams {
+    query: str,
+    limit: u64,
+    only_compatible: bool,
+    check: bool = true,
+}
+
+@derive(std.Json)
+priv struct SearchReply {
+    results: Vec<core.models.HubResult>,
+}
+
+@derive(std.Json)
+priv struct RepoParams {
+    repo: str,
+}
+
+priv fn typed<T: std.Json>(mut c: WorkerClient, method: str, params_json: str, on_event: Event -> bool) -> T fails { WorkerError } {
+    let json = call(mut c, method, params_json, on_event)?
+    try { std.json.decode<T>(json)? } catch {
+        std.json.Bad { .. } => fail WorkerError.BadReply { method: method.clone() },
+    }
+}
+
+pub fn hello(mut c: WorkerClient) -> Hello fails { WorkerError } {
+    typed<Hello>(mut c, "hello", "{}", { _ => false })?
+}
+
+pub fn status(mut c: WorkerClient, model_id: str) -> ModelStatus fails { WorkerError } {
+    typed<ModelStatus>(mut c, "models.status", std.json.encode(ModelParams { model_id: model_id.clone() }), { _ => false })?
+}
+
+/// Downloads a model's weights. `on_event` sees the progress; a download cannot stop.
+pub fn pull(mut c: WorkerClient, model_id: str, on_event: Event -> bool) -> Pulled fails { WorkerError } {
+    typed<Pulled>(mut c, "models.pull", std.json.encode(ModelParams { model_id: model_id.clone() }), on_event)?
+}
+
+/// Live Hub search (`models.search`), best first. `limit` is 1 to 50; an empty query
+/// lists the most-downloaded compatible models. Every row's config is checked, also
+/// without `only_compatible`.
+pub fn search(mut c: WorkerClient, query: str, limit: u64, only_compatible: bool) -> Vec<core.models.HubResult> fails { WorkerError } {
+    let params = std.json.encode(SearchParams { query: query.clone(), limit, only_compatible, check: true })
+    let reply = typed<SearchReply>(mut c, "models.search", params, { _ => false })?
+    reply.results.clone()
+}
+
+/// One repo's facts without downloading it (`models.inspect`).
+pub fn inspect(mut c: WorkerClient, repo: str) -> core.models.HubResult fails { WorkerError } {
+    typed<core.models.HubResult>(mut c, "models.inspect", std.json.encode(RepoParams { repo: repo.clone() }), { _ => false })?
+}
+
+/// Asks the worker to exit, and kills it if it has not within ten seconds. A stalled
+/// worker is killed at once.
+pub fn shutdown(move c: WorkerClient) needs { std.sys.Process } {
+    let _ = try send(mut c, "shutdown", "{}")
+    c.child.close_stdin()
+    let patience = if c.stalled_s.is_some() { 0 } else { SHUTDOWN_NS }
+    let done = try { c.child.wait_within(patience)?.is_some() } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let WorkerClient { child, .. } = c
+    if done {
+        let _ = try child.wait()
+    } else {
+        child.abort()
+    }
+}

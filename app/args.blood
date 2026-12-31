@@ -1,0 +1,145 @@
+/// What the `autonobg` command line accepts.
+namespace app.cli
+
+/// The arguments of `run`. The processing options are the same as `resolve` takes.
+@derive(cli.Command)
+pub struct RunArgs {
+    @cli.Command(positional: true, help: "Videos, images, folders or globs to process")
+    inputs: Vec<str>,
+    @cli.Command(short: "o", long: "out", help: "Output folder")
+    out: Option<str>,
+    @cli.Command(help: "Model id (see `models list`), or hf:owner/name from the Hub")
+    model: Option<str>,
+    @cli.Command(help: "What to cut out, for models that take text")
+    prompt: Option<str>,
+    @cli.Command(help: "Comma list of mov, png, matte", default: "mov")
+    format: str,
+    @cli.Command(help: "auto, cuda, mps or cpu", default: "auto")
+    device: str,
+    @cli.Command(help: "Frames per model call", default: "1")
+    batch: u64,
+    @cli.Command(long: "no-half", help: "Do not use fp16 on CUDA")
+    no_half: bool,
+    @cli.Command(help: "Estimate the foreground colour under soft edges")
+    refine: bool,
+    @cli.Command(help: "Temporal smoothing of the matte, from 0 up to 1", default: "0")
+    smooth: f64,
+    @cli.Command(help: "Also take folders inside the input folders")
+    recursive: bool,
+    @cli.Command(long: "skip-existing", help: "Skip inputs whose outputs are all there and complete")
+    skip_existing: bool,
+    @cli.Command(long: "fail-fast", help: "Stop at the first input that fails")
+    fail_fast: bool,
+    @cli.Command(help: "Write a JSON summary of the run to this file")
+    report: Option<str>,
+}
+
+/// The arguments of `resolve`: the processing options, and which timeline clips.
+@derive(cli.Command)
+pub struct ResolveArgs {
+    @cli.Command(short: "o", long: "out", help: "Output folder (default: a new one in the data folder)")
+    out: Option<str>,
+    @cli.Command(help: "Model id (see `models list`), or hf:owner/name from the Hub")
+    model: Option<str>,
+    @cli.Command(help: "What to cut out, for models that take text")
+    prompt: Option<str>,
+    @cli.Command(help: "Comma list of mov, png, matte", default: "mov")
+    format: str,
+    @cli.Command(help: "auto, cuda, mps or cpu", default: "auto")
+    device: str,
+    @cli.Command(help: "Frames per model call", default: "1")
+    batch: u64,
+    @cli.Command(long: "no-half", help: "Do not use fp16 on CUDA")
+    no_half: bool,
+    @cli.Command(help: "Estimate the foreground colour under soft edges")
+    refine: bool,
+    @cli.Command(help: "Temporal smoothing of the matte, from 0 up to 1", default: "0")
+    smooth: f64,
+    @cli.Command(help: "Comma list of timeline item ids, instead of the clip under the playhead")
+    items: Option<str>,
+    @cli.Command(help: "Every video item on the timeline")
+    all: bool,
+}
+
+/// Model registry commands.
+@derive(cli.Command)
+pub enum ModelsCommand {
+    /// List the models
+    List,
+    /// Download a model's weights
+    Pull {
+        @cli.Command(positional: true, help: "Model id or hf:owner/name")
+        id: str,
+    },
+    /// Search the Hugging Face Hub for models that work here
+    Search {
+        @cli.Command(positional: true, help: "Words to search for; none lists the most downloaded")
+        query: Option<str>,
+        @cli.Command(help: "How many results, 1 to 50", default: "20")
+        limit: u64,
+        @cli.Command(help: "Search the whole Hub and list incompatible repos too")
+        all: bool,
+        @cli.Command(help: "Print JSON instead of a table")
+        json: bool,
+    },
+    /// Add a Hub repo to your models
+    Add {
+        @cli.Command(positional: true, help: "owner/name on the Hub")
+        repo: str,
+        @cli.Command(help: "Download the weights as well")
+        pull: bool,
+        @cli.Command(help: "Add a repo whose compatibility could not be checked")
+        force: bool,
+    },
+    /// Remove a model you added
+    Remove {
+        @cli.Command(positional: true, help: "Model id")
+        id: str,
+    },
+    /// Show one model, or a Hub repo you have not added
+    Info {
+        @cli.Command(positional: true, help: "Model id or owner/name")
+        id: str,
+    },
+}
+
+/// Flags of `install-resolve-script`.
+@derive(cli.Command, Copy)
+pub struct ScriptArgs {
+    @cli.Command(long: "no-watcher", help: "Do not start the watcher at login")
+    no_watcher: bool,
+}
+
+/// Flags of `install-watcher` and `uninstall-watcher`.
+@derive(cli.Command, Copy)
+pub struct WatcherArgs {
+    @cli.Command(long: "dry-run", help: "Print what would change, and change nothing")
+    dry_run: bool,
+}
+
+/// Local AI background removal.
+@derive(cli.Command)
+@cli.Command(name: "autonobg", version: "0.1.0")
+pub enum Command {
+    /// Open the window with files, folders or globs queued
+    Open {
+        @cli.Command(positional: true, help: "Videos, images, folders or globs to queue")
+        inputs: Vec<str>,
+    },
+    /// Cut the background out of videos and images
+    Run(RunArgs),
+    /// Search, add, list or download models
+    Models(ModelsCommand),
+    /// Show the paths, the accelerator and the worker's versions
+    Doctor,
+    /// Process clips on the DaVinci Resolve timeline
+    Resolve(ResolveArgs),
+    /// Add AutoNobg to Resolve's Workspace > Scripts menu
+    InstallResolveScript(ScriptArgs),
+    /// Start the Resolve watcher at login
+    InstallWatcher(WatcherArgs),
+    /// Stop starting the Resolve watcher at login
+    UninstallWatcher(WatcherArgs),
+    /// Serve the MCP tools on stdin and stdout
+    Mcp,
+}
